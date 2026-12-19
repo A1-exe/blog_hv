@@ -10,6 +10,15 @@
 - **`docs/GUEST_OS_IMPLEMENTATION.md`**: Implementation plan for booting Windows and Linux guests and adding single-core snapshot fuzzing.
 - **`docs/INTERACTIVE_DEBUGGING.md`**: Functional specification for live, GDB-style kernel and userland debugging (planned after snapshotting).
 
+## Prerequisites
+
+Install the following host tools before building `blog_hv`:
+
+- **Rust via `rustup`**: [rust-toolchain.toml](rust-toolchain.toml) selects the `nightly` channel along with the `x86_64-unknown-none` target, `rust-src`, and `llvm-tools-preview`. When you invoke Cargo, `rustup` installs these components automatically, while [.cargo/config.toml](.cargo/config.toml) enables the unstable `bindeps` feature (`-Z bindeps`).
+- **Host C toolchain (`cc`)**: Cargo build scripts need a native C compiler and linker. Install `build-essential` on Debian or Ubuntu (`sudo apt update && sudo apt install -y build-essential`).
+- **QEMU (`qemu-system-x86_64`)**: The `qemu-bios` and `qemu-uefi` runners boot the BIOS and UEFI disk images inside QEMU. Debian and Ubuntu provide this binary in the `qemu-system-x86` package (`sudo apt install -y qemu-system-x86`).
+- **Git submodules**: Clone the repository with `git clone --recursive`, or populate `kernel/` and `hypervisor/` afterward using `git submodule update --init --recursive`.
+
 ## Running the Current Demo
 
 Build and boot the kernel with the AMD-V guest demo under QEMU:
