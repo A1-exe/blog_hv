@@ -8,6 +8,7 @@
 - **`kernel/`** ([blog_hv_kernel](https://github.com/A1-exe/blog_hv_kernel)): Bare-metal x86-64 host kernel that initializes memory management, enables AMD-V, launches a 64-bit guest demo, handles `CPUID`, `VMMCALL`, and `HLT` VM-Exits, and verifies guest execution results.
 - **`src/bin/`**: QEMU runner binaries (`qemu-bios` and `qemu-uefi`) for testing the built BIOS and UEFI disk images.
 - **`docs/GUEST_OS_IMPLEMENTATION.md`**: Implementation plan for booting Windows and Linux guests and adding single-core snapshot fuzzing.
+- **`docs/INTERACTIVE_DEBUGGING.md`**: Functional specification for live, GDB-style kernel and userland debugging (planned after snapshotting).
 
 ## Running the Current Demo
 
@@ -29,5 +30,6 @@ The kernel outputs hypervisor initialization, VM-Exit handling (`CPUID`, `VMMCAL
 
 - **Transparent OS Booting**: Chainload Linux and Windows directly on real platform hardware (or QEMU's existing hardware) with minimal VMCB intercepts, avoiding full motherboard and device emulation.
 - **Single-Core Snapshot Fuzzing**: Freeze a booted guest immediately before a target parser executes, isolate guest RAM into read-only NPT Copy-on-Write pages, and run fast CPU-and-memory reset loops free of live device side effects.
+- **Interactive Hypervisor Debugging** *(post-snapshotting)*: Attach a standard GDB client over a host-only transport to inspect, patch, step, and checkpoint a live running guest without in-guest agents.
 
-See [docs/GUEST_OS_IMPLEMENTATION.md](docs/GUEST_OS_IMPLEMENTATION.md) for the full design, architectural trade-offs, hardware caveats (DMA, disk divergence, watchdogs, paged-out memory), and phased implementation milestones.
+See [docs/GUEST_OS_IMPLEMENTATION.md](docs/GUEST_OS_IMPLEMENTATION.md) for the OS bring-up and snapshotting roadmap, and [docs/INTERACTIVE_DEBUGGING.md](docs/INTERACTIVE_DEBUGGING.md) for the interactive debugging specification.

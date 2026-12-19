@@ -207,3 +207,5 @@ Everything above assumes a single vCPU (`maxcpus=1` / `numproc 1`). Expanding to
    - Add snapshot capture (`Vmcb` + `GuestRegisters` + `XSAVE` + NPT write-protection) that a `VMMCALL` or software breakpoint triggers.
    - Implement `#NPF` Copy-on-Write page faulting, dirty-list tracking, `tsc_offset` restoration, and I/O-exit bailout in `hypervisor/src/svm/mod.rs`.
    - Validate on a tight in-memory parser harness inside a snapshotted Linux or Windows guest.
+5. **Phase 5 — Interactive Hypervisor Debugging**
+   - Build live GDB-style kernel and userland debugging on top of the verified snapshotting facilities; see [INTERACTIVE_DEBUGGING.md](INTERACTIVE_DEBUGGING.md).
