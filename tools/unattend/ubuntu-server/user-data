@@ -1,0 +1,42 @@
+#cloud-config
+autoinstall:
+  version: 1
+  locale: en_US.UTF-8
+  keyboard:
+    layout: us
+  identity:
+    hostname: bloghv-ubuntu-server
+    username: ava
+    password: "$6$zYJ6lToqQokETucJ$QFfk5W5iOQ1VCoC29fEK0bShdbeL2tdu4YVo9tpoISoymLf90GVFt0Pe1D6e87kAZmiXobNRwXAfHGl/6iuVk1"
+  ssh:
+    install-server: true
+    allow-pw: true
+  storage:
+    layout:
+      name: direct
+  packages:
+    - gcc
+    - make
+    - curl
+  late-commands:
+    - echo 'ava ALL=(ALL) NOPASSWD:ALL' > /target/etc/sudoers.d/ava
+    - chmod 0440 /target/etc/sudoers.d/ava
+    - mkdir -p /target/etc/systemd/system/getty@tty1.service.d /target/etc/systemd/system/serial-getty@ttyS0.service.d
+    - printf '[Service]\nExecStart=\nExecStart=-/sbin/agetty --autologin ava --noclear %%I $TERM\n' > /target/etc/systemd/system/getty@tty1.service.d/autologin.conf
+    - printf '[Service]\nExecStart=\nExecStart=-/sbin/agetty --autologin ava --keep-baud 115200,57600,38400,9600 - %%I $TERM\n' > /target/etc/systemd/system/serial-getty@ttyS0.service.d/autologin.conf
+    - sed -i 's/^GRUB_TIMEOUT=.*/GRUB_TIMEOUT=1/' /target/etc/default/grub
+    - sed -i 's/^GRUB_CMDLINE_LINUX_DEFAULT=.*/GRUB_CMDLINE_LINUX_DEFAULT="console=tty1 console=ttyS0,115200n8"/' /target/etc/default/grub
+    - curtin in-target -- update-grub
+    - |
+      mkdir -p /mnt/cidata_copy
+      mount -o ro LABEL=CIDATA /mnt/cidata_copy || true
+      if [ -f /mnt/cidata_copy/guest_snapshot_probe ]; then
+        cp /mnt/cidata_copy/guest_snapshot_probe /target/home/ava/guest_snapshot_probe
+        chmod +x /target/home/ava/guest_snapshot_probe
+      fi
+      if [ -f /mnt/cidata_copy/guest_snapshot_probe.c ]; then
+        cp /mnt/cidata_copy/guest_snapshot_probe.c /target/home/ava/guest_snapshot_probe.c
+      fi
+      umount /mnt/cidata_copy || true
+      curtin in-target -- chown -R ava:ava /home/ava
+  shutdown: poweroff

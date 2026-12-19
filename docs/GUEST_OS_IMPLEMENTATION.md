@@ -186,26 +186,49 @@ Testing under QEMU's software emulator (TCG) introduces two constraints that app
 - Default `qemu64` in QEMU TCG advertises `SVM=true`, `NPT=false`, and `NRIP_SAVE=false`. Testing NPT paths under QEMU requires `-cpu qemu64,+npt` (or KVM nested virtualization / bare-metal AMD hardware).
 - Because QEMU TCG lacks `NRIP_SAVE`, every instruction intercept handler must retain an explicit instruction-length fallback in `Vm::advance_rip` (`hypervisor/src/svm/mod.rs`).
 
-### 6. Multi-Core (SMP) Expansion
+### 6. Multi-Core (SMP) Support
 
-Everything above assumes a single vCPU (`maxcpus=1` / `numproc 1`). Expanding to SMP later requires bringing up host application processors (APs), allocating per-core `VM_HSAVE_PA`, `host_vmcb_pa`, and `Vmcb` structures in `hypervisor/src/svm/mod.rs`, and synchronizing dirty-page resets across cores.
+`blog_hv` boots multi-core guests natively up to 16 logical CPUs (`MAX_VCPUS = 16`):
+
+- **CPU Topology Discovery**: `uefi-loader` queries `EFI_MP_SERVICES_PROTOCOL` before `ExitBootServices` to enumerate logical processors and initial APIC IDs, allocating per-vCPU `HSAVE`, host/guest `VMCB`, 64 KiB host stacks, and `VcpuRuntime` slots inside a 48 MiB `<4 GiB` `EfiReservedMemoryType` arena.
+- **Cold & Warm AP Bring-Up**: `uefi-loader` installs a position-independent 16/32/64-bit trampoline in a `<1 MiB` reserved page (`hypervisor/src/svm/ap_trampoline.rs`) and unmaps xAPIC `0xFEE0_0000` in NPT (while intercepting `MSR_X2APIC_ICR` `0x830` in `MSRPM`). Cold APs redirect their first `SIPI` to the trampoline and enter AMD-V guest mode at the OS's real-mode vector (`VV:0000`). Already-virtualized APs (such as after OVMF `ExitBootServices`) receive a virtual `INIT` delivered over an edge-triggered NMI (avoiding AMD-V's latched hardware `INIT` loop), retire the physical NMI via `HostDescriptorTables.idt[2]` (`ack_host_nmi`), and re-initialize their VMCB on the OS's `SIPI`. Once every post-`ExitBootServices` AP enables `EFER.LME`, `blog_hv` restores 1:1 xAPIC pass-through at `0xFEE0_0000`.
+- **SMP Snapshot Rendezvous**: Snapshot `CAPTURE`, `RESTORE`, and `RELEASE` serialize behind `rendezvous_lock`, quiesce sibling vCPUs at `VMEXIT_NMI` using a two-phase barrier (`rendezvous_arrived` / `rendezvous_departed`) before locking shared NPT state, keep the 32-bit PCI/APIC/VGA MMIO hole `[2 GiB .. 4 GiB)` directly writable, preserve per-vCPU snapshot state across task migrations (`snap_capture_vcpu`), synchronize `tsc_offset`, and re-arm one-shot LAPIC timers.
+
+### 7. Architecture B: Dedicated Bare-Metal Static-Snapshot Fuzzing OS
+
+Live transparent OS pass-through (`uefi-loader/`) lets you boot full Ubuntu and Windows guests on real or nested AMD hardware, yet running a continuous fuzzing rig underneath a live Windows or Linux host still carries bare-metal constraints (Secure Boot/BitLocker, live PCIe DMA corruption without an AMD-Vi IOMMU, disk state divergence, and cross-core synchronization).
+
+Architecture B eliminates every one of those bare-metal constraints by splitting snapshot capture from bare-metal execution:
+
+1. **Capture Once (`src/bin/capture-snapshot.rs`)**: Boot the golden Ubuntu 26.04 or Windows 11 image inside QEMU or VMware, lock the target working set in RAM, pause at target entry, and export CPU state (`RIP`, `RSP`, `GPRs`, `CR0..CR4`, `EFER`, segments, `GDTR`/`IDTR`, `XSAVE`) plus sparse guest physical RAM into a portable `.bhs` (`BLOGSNAP`) file (`hypervisor/src/svm/static_snapshot.rs`).
+2. **Bundle Once (`src/bin/mk-fuzz-disk.rs`)**: Embed the `.bhs` snapshot directly as a `bootloader` 0.11 ramdisk inside a self-contained UEFI/BIOS boot image (`blog_hv-fuzz-uefi.img`, `blog_hv-fuzz-bios.img`, `blog_hv-fuzz-uefi.vmdk`). No bare-metal NVMe, SATA, or filesystem driver runs on the fuzzing machine.
+3. **Fuzz Lock-Free Across Every Bare-Metal Core (`kernel/src/fuzz_os.rs` & `hypervisor/src/svm/fuzzer.rs`)**:
+   - The bare-metal kernel boots directly on the AMD fuzzing machine (no live Windows or Linux OS, no active PCIe bus masters, no IOMMU required, and safe COM1 probing on UART-less boards in `kernel/src/serial.rs`).
+   - `kernel/src/acpi.rs` parses `RSDP -> RSDT/XSDT -> MADT` to discover all bare-metal logical CPUs and Local APIC IDs.
+   - `fuzz_os.rs` loads sparse golden guest physical RAM once into shared immutable frames (chunked at `<= 1 MiB` for fragmented bare-metal memory maps).
+   - Each physical core owns a private `FuzzWorker<512, 512>` with its own read-only NPT mapped to the shared golden frames, a private 2 MiB `ScratchFramePool`, a private `VMCB`/`HSAVE`/`MSRPM`/`IOPM`, a private `XorShift64Star` mutator, and a dedicated ASID.
+   - `fuzz_os.rs` wakes Application Processors through `ap_trampoline.rs` + `INIT-SIPI-SIPI` using a `<4 GiB` `ap_boot_cr3` and runs lock-free parallel `VMRUN` fuzz loops across every core with zero spinlocks on the hot path.
+   - Every worker intercepts crash exceptions (`#DE`, `#BP`, `#OF`, `#UD`, `#DF`, `#SS`, `#GP`, `#PF`), `PAUSE` (preventing spinlock hangs), `IOIO_PROT`, `MSR_PROT`, `CPUID`, `HLT`, `SHUTDOWN`, and `VMMCALL(FUZZ_DONE)`, reports hex/ASCII crash artifacts immediately, and resets CoW dirty pages back to golden in microseconds.
 
 ---
 
 ## Phased Implementation Roadmap
 
-1. **Phase 1 — Host Memory & NPT Upgrades**
-   - Replace linear `BootInfoFrameAllocator` in `kernel/src/memory.rs` with a free-capable physical frame allocator and scratch frame pool.
-   - Add 2 MiB and 1 GiB page support plus page-permission modification helpers (`set_writable`, `unmap`) in `hypervisor/src/svm/paging.rs`.
-2. **Phase 2 — Pass-Through VMCB & `EFER.SVME` Shadowing**
-   - Add an 8 KiB `MSRPM` allocator and `IA32_EFER` read/write shadowing in `hypervisor/src/svm/mod.rs`.
-   - Add filtered host `CPUID` pass-through (masking the `SVM` bit).
-   - Add `XSAVE`/`FXSAVE` state handling (or soft-float host compilation) in `hypervisor/src/svm/vmrun.rs`.
-3. **Phase 3 — UEFI Chainloader & Transparent OS Boot**
-   - Build a thin UEFI loader crate (using `r-efi`) that runs before `ExitBootServices`, hides hypervisor memory, enters AMD-V pass-through mode, and chainloads Linux (`maxcpus=1`) and Windows (`numproc 1`).
-4. **Phase 4 — Single-Core Snapshot Fuzzing Engine**
-   - Add snapshot capture (`Vmcb` + `GuestRegisters` + `XSAVE` + NPT write-protection) that a `VMMCALL` or software breakpoint triggers.
-   - Implement `#NPF` Copy-on-Write page faulting, dirty-list tracking, `tsc_offset` restoration, and I/O-exit bailout in `hypervisor/src/svm/mod.rs`.
-   - Validate on a tight in-memory parser harness inside a snapshotted Linux or Windows guest.
-5. **Phase 5 — Interactive Hypervisor Debugging**
+1. **Phase 1 — Host Memory & NPT Upgrades** *(Implemented & Verified)*
+   - Replaced linear `BootInfoFrameAllocator` in `kernel/src/memory.rs` with a free-capable physical frame allocator supporting `FrameDeallocator`, contiguous multi-frame allocations, and `ScratchFramePool` in `hypervisor/src/utils/mod.rs`.
+   - Added 2 MiB and 1 GiB page support, `identity_map_range` / `identity_map_range_2m`, on-demand huge-page splitting (`1 GiB -> 2 MiB -> 4 KiB`), `set_writable`, `remap_4k`, `unmap_4k`, `unmap_range`, `write_protect_all_leaves`, `make_gb_range_writable`, and `translate_gva_to_gpa` in `hypervisor/src/svm/paging.rs`.
+2. **Phase 2 — Pass-Through VMCB & `EFER.SVME` Shadowing** *(Implemented & Verified)*
+   - Added 8 KiB `Msrpm`, 12 KiB `Iopm`, and 4 KiB `XSaveArea` in `hypervisor/src/svm/vmcb.rs` plus `IA32_EFER` read/write shadowing, filtered host `CPUID` pass-through (masking `SVM`, `CPUID.1.ECX[31]`, and outer paravirtual leaves `0x4000_0000..=0x4000_FFFF`), and `ack_host_nmi` in `hypervisor/src/svm/passthrough.rs`.
+   - Added `FXSAVE64`/`XSAVE64`-preserving `svm_vmrun_xsave` and live-state `svm_capture_and_launch` in `hypervisor/src/svm/vmrun.rs` using `extern "sysv64"`.
+   - Added `kernel::init_hypervisor_only()` in `kernel/src/lib.rs` to release host PIC/PIT/keyboard ownership when running pass-through guests.
+3. **Phase 3 — Multicore (SMP) UEFI Chainloader & Transparent OS Boot** *(Implemented & Verified)*
+   - Built `uefi-loader/` (`x86_64-unknown-uefi`, using `r-efi`) with full SMP AP bring-up (`ap_trampoline.rs`, `lapic.rs`), a 48 MiB `<4 GiB` `EfiReservedMemoryType` arena, private host `CR3`/`GDT`/`IDT`/`RSP`, `GetMemoryMap` and `ExitBootServices` hooks, and 1:1 NPT isolation.
+   - Verified 4-vCPU boots under nested KVM for Ubuntu 26.04.1 LTS Server, Ubuntu 26.04.1 LTS Desktop (GNOME), and Windows 11 Enterprise 25H2 (`bootmgfw.efi` -> `winload.efi` -> `ntoskrnl.exe` with all 4 vCPUs active inside AMD-V).
+   - Added `src/bin/mk-uefi-disk.rs` to emit raw GPT FAT32 (`target/boot_media/blog_hv-uefi.img`) and VMware Workstation VMDK (`target/boot_media/blog_hv-uefi.vmdk`) boot media. See [VMWARE_AND_TESTING_GUIDE.md](VMWARE_AND_TESTING_GUIDE.md).
+4. **Phase 4 — Multicore Snapshot Fuzzing & Architecture B Bare-Metal Fuzzer** *(Implemented & Verified)*
+   - Implemented `SnapshotEngine` in `hypervisor/src/svm/snapshot.rs` with zero-copy NPT write-protection, on-demand huge-page splitting, `#NPF` Copy-on-Write page faulting, dirty-list tracking, CoW-safe `inject_guest_bytes`, `tsc_offset` restoration, ASID TLB flushing, commit-on-release, `IOIO_PROT` hardware I/O bailout, and `arm_static` for pre-mapped static snapshots.
+   - Added two-phase NMI rendezvous and migration-safe per-vCPU capture/restore in `uefi-loader/src/runtime.rs`.
+   - Implemented Architecture B: portable `.bhs` (`BLOGSNAP`) static snapshot format (`hypervisor/src/svm/static_snapshot.rs`), lock-free per-core `FuzzWorker` (`hypervisor/src/svm/fuzzer.rs`), `no_std` ACPI `MADT` SMP discovery (`kernel/src/acpi.rs`), dedicated bare-metal fuzzing OS (`kernel/src/fuzz_os.rs`), and host capture/bundling/runner CLI tools (`capture-snapshot`, `mk-fuzz-disk`, `qemu-fuzz`, `tools/ubuntu_fuzz_target.c`).
+   - Verified end-to-end across all three execution tiers: `kernel/src/svm.rs` single-core snapshot demo, live 4-vCPU Ubuntu 26.04 Linux 7.0 guests (`tools/guest_snapshot_probe.c`), and Architecture B 4-core bare-metal static-snapshot fuzzing on both the synthetic parser target and a real Ring-3 Ubuntu 26.04 Linux 7.0 userland ELF snapshot (`snapshots/ubuntu_target.bhs`).
+5. **Phase 5 — Interactive Hypervisor Debugging** *(Planned)*
    - Build live GDB-style kernel and userland debugging on top of the verified snapshotting facilities; see [INTERACTIVE_DEBUGGING.md](INTERACTIVE_DEBUGGING.md).

@@ -1,2 +1,10 @@
-/target
+target/
+/isos
+/images
+/snapshots
 *.log
+*.iso
+*.img
+*.vmdk
+*.qcow2
+*.bhs
