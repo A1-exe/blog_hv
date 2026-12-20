@@ -1,235 +1,166 @@
-# Windows and Linux Guest Support Implementation Plan
+# Windows and Linux Guest Support Architecture and Implementation
 
-This document specifies how to evolve `blog_hv` from its current single-core 64-bit guest demo into an AMD-V hypervisor capable of booting Windows and Linux guests and running fast single-core snapshot fuzzing.
+This document explains how `blog_hv` runs multicore Windows 11 and Ubuntu Linux guests under AMD-V (SVM), how it executes live and static Nested Page Table (NPT) Copy-on-Write (CoW) snapshot fuzzing, and which architectural constraints bound each mode.
 
-## Project Baseline and Vision
+## Architectural Overview
 
-Today, `blog_hv` boots a Rust kernel (`kernel/`) under BIOS or UEFI in QEMU, enables AMD-V (`EFER.SVME` and `MSR VM_HSAVE_PA`), and runs a position-independent 64-bit guest payload through the `hypervisor/` crate. The hypervisor intercepts `CPUID`, `VMMCALL`, and `HLT`, modifies guest registers, resumes execution, and verifies guest memory outputs upon completion.
+Rather than emulating a complete virtual motherboard like QEMU or KVM, `blog_hv` follows the **transparent pass-through Type-1 model** used by thin research hypervisors (`orange_slice`, `falkervisor_grilled_cheese`, `SimpleSvm`, and `SimpleVisor`). The project pairs that live OS mode with a dedicated offline fuzzing mode (Architecture B):
 
-Rather than emulating a complete virtual motherboard like QEMU or KVM, `blog_hv` targets the **transparent pass-through Type-1 model** popularized by thin hypervisors and research fuzzers (`orange_slice`, `falkervisor_grilled_cheese`, `SimpleSvm`, and `SimpleVisor`). Under this model:
-
-1. The hypervisor starts early on a single core (or all cores), protects its own memory, and exposes real motherboard hardware directly to one guest OS.
-2. Windows and Linux boot through genuine firmware and hardware without synthetic ACPI, PCI, disk, GPU, or timer emulators.
-3. For security research and fuzzing, the hypervisor freezes the booted OS right before a target parser runs, disconnects external devices, and executes high-speed CPU and Copy-on-Write (CoW) RAM resets.
+1. **Transparent multicore OS boot (`uefi-loader/`)**: The UEFI loader starts before `ExitBootServices`, reserves private hypervisor memory, brings all logical CPUs into AMD-V, and exposes physical motherboard hardware (or QEMU's hardware) directly to one guest OS. Windows 11 and Ubuntu Linux boot through real firmware and hardware without synthetic ACPI, PCI, disk, GPU, or timer emulators.
+2. **Live NPT Copy-on-Write snapshotting (`hypervisor/src/svm/snapshot.rs`, `uefi-loader/src/hold.rs`)**: Inside a running guest, a `VMMCALL` hypercall parks sibling CPUs, write-protects guest NPT leaf pages, and executes microsecond-scale CPU and CoW RAM rollbacks before releasing the guest back to normal execution.
+3. **Architecture B bare-metal static-snapshot fuzzing (`kernel/src/fuzz_os.rs`, `hypervisor/src/svm/fuzzer.rs`)**: For continuous high-speed fuzzing on physical AMD rigs, you capture a portable `.bhs` (`BLOGSNAP`) snapshot once inside QEMU or VMware and boot `blog_hv`'s bare-metal fuzzing OS directly across all physical cores—with no live guest OS, no IOMMU requirement, and lock-free per-core NPT CoW workers.
 
 ---
 
-## Architectural Strategy: Transparent Pass-Through
+## Transparent Pass-Through Strategy
 
-AMD-V defaults to hardware pass-through for every operation that software does not explicitly intercept in the Virtual Machine Control Block (VMCB). Clearing intercept bits lets the guest communicate directly with physical devices (or, during development, with QEMU's existing emulated motherboard):
+AMD-V passes every operation through to physical hardware unless software sets an explicit intercept bit in the Virtual Machine Control Block (VMCB). Clearing unnecessary intercepts lets the guest drive real peripherals (or QEMU's existing emulated devices) at native speed:
 
-| Subsystem | Synthetic VMM (QEMU/Firecracker) | Transparent Pass-Through (`blog_hv` target) |
+| Subsystem | Synthetic VMM (QEMU/Firecracker) | Transparent Pass-Through (`blog_hv`) |
 | --- | --- | --- |
-| Firmware | Emulates SeaBIOS or OVMF inside guest RAM | Chainloads the platform's existing UEFI or BIOS boot path |
-| Storage & PCI | Emulates IDE, AHCI, NVMe, or VirtIO-blk | Passes physical PCIe BARs and I/O ports directly to the guest |
-| Interrupts & Timers | Emulates PIC, Local APIC, I/O APIC, HPET, RTC | Clears `INTERCEPT_INTR` so the guest owns physical interrupt controllers |
-| Guest RAM | Maps isolated virtual RAM with MMIO holes | Identity-maps physical memory 1:1, hiding only hypervisor RAM |
-| Multi-tenancy | Runs many isolated VMs on one host | Runs one OS on the hardware (or offline snapshots during fuzzing) |
+| Firmware | Emulates SeaBIOS or OVMF inside guest RAM | Chainloads the platform's existing UEFI boot path (`uefi-loader/`) |
+| Storage and PCI | Emulates IDE, AHCI, NVMe, or VirtIO-blk | Passes physical PCIe BARs and I/O ports directly to the guest |
+| Interrupts and Timers | Emulates PIC, Local APIC, I/O APIC, HPET, RTC | Clears `INTERCEPT_INTR` so the guest owns physical interrupt controllers |
+| Guest RAM | Maps isolated virtual RAM with MMIO holes | Identity-maps physical memory 1:1 while unmapping hypervisor frames |
+| Multi-tenancy | Runs many isolated VMs on one host | Runs one OS on the hardware (or offline `.bhs` snapshots during fuzzing) |
 
-You introduce device stubs or intercepts only when you explicitly want to control, observe, or isolate a specific resource.
+The hypervisor introduces intercepts only where isolation, AP bring-up, or snapshotting demands control.
 
 ---
 
-## Core Hypervisor Changes Required
+## Six Core Hypervisor Design Pillars
 
-Before booting either Linux or Windows, `blog_hv` requires six targeted changes across `hypervisor/` and `kernel/`.
+Booting unmodified Windows and Linux kernels underneath AMD-V relies on six design choices implemented across `hypervisor/`, `uefi-loader/`, and `kernel/`.
 
-### 1. Preserve Firmware Handoff Instead of Exiting Boot Services
+### 1. Preserve Firmware Handoff Before `ExitBootServices`
 
-The `bootloader` 0.11 crate currently exits UEFI boot services (or leaves BIOS real mode) before jumping to `kernel_main` in `kernel/src/main.rs`. Once `bootloader` tears down firmware state, the kernel cannot chainload `\EFI\Microsoft\Boot\bootmgfw.efi` or BIOS `INT 19h`.
+The `bootloader` 0.11 crate exits UEFI boot services before jumping to `kernel_main` in `kernel/src/main.rs`, which prevents the bare-metal kernel from chainloading `\EFI\Microsoft\Boot\bootmgfw.efi` or GRUB.
 
-Two boot paths preserve firmware handoff:
+`blog_hv` solves this with a dedicated UEFI application in `uefi-loader/` (`x86_64-unknown-uefi`, using `r-efi`) that runs prior to `ExitBootServices`:
 
-- **UEFI chainload (preferred for modern hardware and `qemu-uefi`)**: Build a thin UEFI application (using `r-efi`, already present in `Cargo.lock`) that runs before `ExitBootServices`. The application allocates `EfiReservedMemoryType` (or `EfiRuntimeServicesData`) pages for the hypervisor binary, host stack, `HSAVE`, `VMCB`, and Nested Page Tables (NPT). It enables AMD-V, loads the current CPU state into the VMCB, executes `VMRUN` so UEFI itself continues running inside guest mode, and launches the target OS loader (`bootmgfw.efi` or GRUB).
-- **BIOS / PXE stage0 chainload**: Replace `bootloader` 0.11 with a small real-mode stage0 loader that hooks `INT 15h E820` to hide hypervisor memory, enables AMD-V, initializes a 16-bit real-mode VMCB (`CR0.PE = 0`, `CR0.PG = 0`, `CS = 0x0000`, `RIP = 0x7C00`), and executes the disk MBR or `INT 19h` inside the guest.
+- It allocates a 48 MiB `EfiReservedMemoryType` arena below 4 GiB plus a 4 KiB `<1 MiB` AP trampoline page.
+- It builds private host page tables (`host_cr3`), GDT, and IDT (including an IDT vector-2 `iretq` handler for `ack_host_nmi`).
+- It captures live CPU state into the VMCB, enters AMD-V guest mode through `svm_capture_and_launch`, hooks `GetMemoryMap` and `ExitBootServices`, and chainloads Ubuntu Linux or Windows 11 inside guest mode.
 
 ### 2. Release Host Device Ownership
 
-In `kernel/src/lib.rs`, `kernel::init()` currently configures the 8259 PIC (`PICS`) and enables host hardware interrupts for the PIT timer and PS/2 keyboard (`kernel/src/interrupts.rs`). A transparently virtualized guest OS must own those controllers.
+In `kernel/src/lib.rs`, `kernel::init()` initializes the 8259 PIC (`PICS`) and enables host PIT timer and PS/2 keyboard interrupts (`kernel/src/interrupts.rs`) for standalone kernel demos. Transparently virtualized guests must own those controllers themselves.
 
-Remove host PIC, PIT, and keyboard initialization from the hypervisor bring-up path. Because the hypervisor runs only inside `#VMEXIT` handlers with `GIF = 0`, it does not need host timer interrupts. Reserve only a single out-of-band debug channel (such as COM1 serial or a dedicated NIC) for hypervisor logs.
+`kernel::init_hypervisor_only()` skips host PIC, PIT, and keyboard setup, while `uefi-loader/` never takes ownership of guest interrupt controllers. Because `#VMEXIT` handlers run with `GIF = 0`, the hypervisor needs no host timer interrupts and reserves only COM1 serial for out-of-band telemetry.
 
-### 3. Switch VMCB Intercepts to Pass-Through Mode
+### 3. Configure VMCB Intercepts for Pass-Through
 
-Update `init_long_mode_vmcb` (and add a real-mode / live-state initializer) in `hypervisor/src/svm/mod.rs`:
+In `hypervisor/src/svm/passthrough.rs`, pass-through VMCB initialization keeps intercepts minimal:
 
-- **Clear** `intercept_exceptions`, `intercept1::INTR`, `intercept1::HLT`, and `intercept1::IOIO_PROT`. The guest handles its own exceptions, hardware IRQs, power halts, and legacy port I/O directly.
-- **Keep** `intercept2::VMRUN` (mandatory in AMD-V) and `intercept2::VMMCALL` (hypercall channel for snapshot triggers and host telemetry).
-- **Forward `CPUID` with minimal masking**: Pass host `__cpuid_count(leaf, subleaf)` outputs directly to the guest, clearing `CPUID Fn8000_0001_ECX[SVM]` (bit 2). Hiding SVM stops Windows (Hyper-V/VBS) and Linux (KVM) from attempting nested virtualization inside the guest.
+- It clears `intercept_exceptions`, `intercept1::INTR`, `intercept1::HLT`, and `intercept1::IOIO_PROT`, so the guest handles exceptions, hardware IRQs, idle halts, and port I/O directly.
+- It keeps `intercept2::VMRUN` (mandatory under AMD-V) and `intercept2::VMMCALL` (the `BLOGHV` hypercall channel).
+- It intercepts `CPUID`, forwards host `__cpuid_count(leaf, subleaf)` results to the guest, and clears `CPUID Fn8000_0001_ECX[SVM]` (bit 2), `CPUID.1.ECX[31]` (hypervisor present), the TSC-deadline timer bit, and outer paravirtual leaves (`0x4000_0000..=0x4000_FFFF`). Hiding SVM prevents Windows (Hyper-V/VBS) and Linux (KVM) from enabling nested virtualization inside the guest.
 
 ### 4. Shadow `IA32_EFER.SVME` Through `MSRPM`
 
-AMD-V requires guest `EFER.SVME` (bit 12) to remain `1` on every `VMRUN`; otherwise the CPU rejects entry with `VMEXIT_INVALID` (`-1`). Both Linux and Windows overwrite `IA32_EFER` during boot (`LME | NXE | SCE`) with bit 12 cleared.
+AMD-V requires guest `EFER.SVME` (bit 12) to stay `1` on every `VMRUN`; clearing it causes `VMEXIT_INVALID` (`-1`). Both Linux and Windows rewrite `IA32_EFER` during boot (`LME | NXE | SCE`) with bit 12 cleared.
 
-Allocate an 8 KiB `MSRPM` frame, write its physical address to `vmcb.control.msrpm_base_pa`, and set `intercept1::MSR_PROT`. Leave every bit in `MSRPM` at `0` (pass-through) **except** the read and write intercept bits for `MSR 0xC000_0080` (`IA32_EFER`):
+`hypervisor/src/svm/vmcb.rs` provides an 8 KiB `Msrpm` structure that `vmcb.control.msrpm_base_pa` points to with `intercept1::MSR_PROT` enabled. Pass-through mode leaves every MSR unintercepted except `IA32_EFER` (`0xC000_0080`) and x2APIC ICR (`0x830`) during AP bring-up:
 
-- On `WRMSR` to `IA32_EFER`: validate reserved bits, force bit 12 (`SVME`) to `1` in `vmcb.save.efer`, and advance `RIP`.
-- On `RDMSR` from `IA32_EFER`: return `vmcb.save.efer` with bit 12 masked out so the guest sees the value it wrote.
+- On `WRMSR` to `IA32_EFER`: the handler validates reserved bits, forces bit 12 (`SVME`) to `1` in `vmcb.save.efer`, and advances `RIP`.
+- On `RDMSR` from `IA32_EFER`: the handler masks bit 12 out so the guest observes the exact value it wrote.
 
-### 5. Protect Hypervisor Physical Memory
+### 5. Isolate Hypervisor Physical Memory
 
-Guard hypervisor code, stacks, `HSAVE`, `VMCB`, and `MSRPM` frames from guest corruption using either of two layers:
+Two layers protect hypervisor code, stacks, `HSAVE`, `VMCB`, `MSRPM`, and NPT frames from guest corruption:
 
-- **Firmware memory-map reservation (`NP_ENABLE = 0`)**: Mark hypervisor physical frames as `Reserved` in the UEFI memory map or BIOS E820 table. Standard operating systems respect reserved ranges, allowing both Linux and Windows to boot even without Nested Paging.
-- **1:1 Nested Paging (`NP_ENABLE = 1`)**: Extend `hypervisor/src/svm/paging.rs` to support 2 MiB and 1 GiB pages, identity-map all physical memory and MMIO ranges (`PTE_PRESENT | PTE_WRITABLE | PTE_USER`), and unmap only hypervisor-owned frames. Hardware then enforces hypervisor isolation against guest bugs or malicious code.
+- **Firmware memory-map reservation**: `uefi-loader/src/memmap.rs` hooks `GetMemoryMap` and reports the 48 MiB hypervisor arena and `<1 MiB` trampoline page as `EfiReservedMemoryType` so the guest OS never allocates them.
+- **1:1 Nested Paging (`NP_ENABLE = 1`)**: `hypervisor/src/svm/paging.rs` supports 4 KiB, 2 MiB, and 1 GiB pages, identity-maps physical RAM and MMIO ranges (`PTE_PRESENT | PTE_WRITABLE | PTE_USER`), splits huge pages on demand (`1 GiB -> 2 MiB -> 4 KiB`), and unmaps every hypervisor-owned frame. Hardware enforces isolation even against buggy or hostile guest code.
 
 ### 6. Preserve Guest FPU, SSE, and AVX State
 
-Both Windows and Linux use `XMM`/`YMM` registers across kernel and user code. The assembly trampoline in `hypervisor/src/svm/vmrun.rs` currently saves only general-purpose registers and `VMSAVE`/`VMLOAD` segment state.
-
-Two clean options prevent the hypervisor from clobbering guest vector registers:
-
-- Disable SSE and AVX code generation (soft-float) on `x86_64-unknown-none` for the hypervisor exit path so the host never touches FPU or `XMM`/`YMM` registers during a `#VMEXIT`.
-- Save and restore guest `FXSAVE`/`XSAVE` buffers explicitly across `VMRUN` (snapshot capture and restoration require explicit saving anyway).
+Windows and Linux use `XMM`/`YMM` registers across both kernel and user code. In `hypervisor/src/svm/vmrun.rs`, `svm_vmrun_xsave` and `svm_capture_and_launch` (using `extern "sysv64"`) save and restore a 4 KiB-aligned `XSaveArea` (`FXSAVE64`/`XSAVE64`) alongside general-purpose registers and `VMSAVE`/`VMLOAD` segment state across every `VMRUN`. Live snapshots in `uefi-loader/src/hold.rs` and static snapshots in `hypervisor/src/svm/static_snapshot.rs` also preserve extended vector state, protection keys, and hardware debug registers.
 
 ---
 
-## Booting Linux Guests
+## Multi-Core (SMP) Bring-Up and Live Snapshotting
 
-Linux offers two straightforward bring-up milestones.
+`uefi-loader/` boots multi-core Ubuntu and Windows guests natively up to 16 logical CPUs (`MAX_VCPUS = 16`):
 
-### Option A: Transparent UEFI or BIOS Chainload
-
-With the six core changes above in place, chainloading GRUB (`grubx64.efi`) or a Linux EFI stub kernel requires no Linux-specific emulation. Pass `maxcpus=1` on the kernel command line during initial bring-up to stay in single-core mode.
-
-### Option B: Direct 64-Bit Linux Boot (Without Firmware)
-
-If you want to boot Linux directly from the existing `blog_hv` kernel without building a UEFI chainloader first:
-
-1. Enable mandatory NPT (`NP_ENABLE = 1`) and back a contiguous guest physical memory region (for example, 256 MiB) with a real physical frame allocator replacing the linear `BootInfoFrameAllocator` in `kernel/src/memory.rs`.
-2. Load a Linux `bzImage` (or `vmlinux`) and an `initramfs` image into guest physical memory.
-3. Build a 4 KiB Linux `boot_params` ("zero page") structure containing an E820 memory map, `initramfs` bounds, and a command line (`console=ttyS0 earlyprintk=serial nokaslr maxcpus=1`).
-4. Set `RSI` to the `boot_params` physical address and `RIP` to the 64-bit entry point (`kernel_load_addr + 0x200` for `bzImage`).
-5. Add minimal `IOIO` emulation for a 16550 UART (`0x3F8..0x3FF`) plus one timer/interrupt source (Local APIC + VMCB `event_inj`) so Linux boots straight to a serial shell with no disk controller or firmware.
+- **Topology discovery**: Before `ExitBootServices`, `uefi-loader` queries `EFI_MP_SERVICES_PROTOCOL` to enumerate logical processors and APIC IDs, allocating per-vCPU `HSAVE`, host/guest `VMCB`, 64 KiB host stacks, and `VcpuRuntime` slots inside the 48 MiB reserved arena.
+- **Cold and warm AP bring-up**: `uefi-loader` installs a position-independent 16/32/64-bit trampoline in the `<1 MiB` reserved page (`hypervisor/src/svm/ap_trampoline.rs`), unmaps xAPIC `0xFEE0_0000` in NPT, and traps `MSR_X2APIC_ICR` (`0x830`) in `MSRPM`. Cold APs redirect their first `SIPI` to the trampoline and enter AMD-V guest mode at the OS's real-mode vector (`VV:0000`). Already-virtualized APs receive a virtual `INIT` delivered over an edge-triggered NMI (avoiding AMD-V's latched hardware `INIT` loop), retire the physical NMI through `HostDescriptorTables.idt[2]` (`ack_host_nmi`), and re-initialize their VMCB on the OS's `SIPI`. Once every post-`ExitBootServices` AP enables `EFER.LME`, `blog_hv` restores 1:1 xAPIC pass-through at `0xFEE0_0000`.
+- **Sibling-CPU parking during live snapshots (`uefi-loader/src/hold.rs`)**: From `SNAPSHOT_CAPTURE` to `SNAPSHOT_RELEASE`, only the capturing CPU executes guest code. The hypervisor parks every sibling CPU with a host-internal NMI while external interrupts stay pending in the local APIC. If the guest touches a device, executes `HLT` or `MWAIT`, exceeds about two seconds in one iteration, or holds the snapshot longer than about ten seconds total, the hypervisor ends the snapshot early; the guest keeps its current memory, all CPUs resume, and the next `SNAPSHOT_RESTORE` returns `u64::MAX`.
 
 ---
 
-## Booting Windows Guests
+## NPT Copy-on-Write Snapshot Engine
 
-Windows enforces strict firmware, ACPI, and storage expectations and does not support a minimal direct-boot protocol. Two practical approaches avoid writing a full synthetic motherboard:
-
-### Approach 1: Transparent UEFI Chainload (Recommended Cold Boot)
-
-1. Boot Windows once normally to verify single-core stability and set `bcdedit /set numproc 1` (single-core mode simplifies initial bring-up by avoiding AP startup and cross-core synchronization).
-2. Launch `blog_hv`'s UEFI loader before `ExitBootServices`, reserve hypervisor memory, configure the pass-through VMCB (`EFER.SVME` shadowing via `MSRPM`, `CPUID` SVM bit masked, optional 1:1 NPT), and enter guest mode via `VMRUN`.
-3. Chainload `\EFI\Microsoft\Boot\bootmgfw.efi` inside the guest. Windows uses the platform's real UEFI tables, ACPI tables, storage controller, framebuffer, and interrupt controllers directly.
-
-### Approach 2: Offline Snapshot Capture (Recommended for Fuzzing)
-
-For high-speed fuzzing workloads, separate OS booting from fuzzing execution:
-
-1. Boot single-core Windows once in QEMU, Bochs, or a transparent capture boot until execution reaches the exact target entry point (for example, via a `VMMCALL` or software breakpoint right before a parser executes).
-2. Export full physical RAM, the VMCB, `GuestRegisters`, `XSAVE` state, and live non-VMCB MSRs (`IA32_TSC`, `IA32_APIC_BASE`, `IA32_MTRR_*`) into a static snapshot image.
-3. Load that static snapshot directly into `blog_hv`'s NPT without attaching any physical peripherals during fuzzing.
-
----
-
-## Single-Core Snapshot Fuzzing Architecture
-
-On a single vCPU (`maxcpus=1` / `numproc 1`), snapshot capture and reset require no multi-core locking or IPI coordination. Targeting in-memory parsing logic—snapshotting immediately before parsing begins—keeps the fuzzing loop confined to CPU and RAM state.
+`SnapshotEngine` (`hypervisor/src/svm/snapshot.rs`) drives both live pass-through snapshots (`uefi-loader/`) and static bare-metal fuzzing (`kernel/src/fuzz_os.rs`):
 
 ### Snapshot Capture
 
-1. Save one `Vmcb` (4 KiB), one `GuestRegisters` struct (112 bytes), one `XSAVE` buffer, and the snapshot's baseline `IA32_TSC` value.
-2. Walk the guest's NPT root (`N_CR3`) and clear `PTE_WRITABLE` on every guest RAM leaf page. All guest RAM now acts as a read-only golden snapshot with zero upfront memory duplication.
+1. Save `Vmcb` (4 KiB), `GuestRegisters` (112 bytes), `XSaveArea`, non-VMCB live registers, and baseline `IA32_TSC`.
+2. Walk the guest's NPT root (`N_CR3`) and clear `PTE_WRITABLE` on every guest RAM leaf page. All guest RAM now serves as a read-only golden image with zero upfront page duplication.
 
 ### Copy-on-Write Execution (`#NPF`)
 
-1. Inject the mutated test input into the target's guest memory buffer (translating the target virtual address through the guest's `CR3` and NPT).
-2. Run the guest via `VMRUN`.
-3. When the guest writes to any read-only NPT page, AMD-V raises `#NPF` (`exit_code::NPF = 0x400`) with the write bit set in `exit_info_1` and the faulting guest physical address in `exit_info_2`.
-4. Pop a 4 KiB scratch frame from a pre-allocated host pool, copy the original 4 KiB golden page into it, remap that single NPT entry to `(scratch_hpa, PTE_PRESENT | PTE_WRITABLE | PTE_USER)`, push `(gpa, original_hpa, scratch_hpa)` onto a flat dirty list, and resume `VMRUN`.
+1. Inject the mutated input into the target's guest virtual buffer by walking guest `CR3` and NPT (`translate_gva_to_gpa`).
+2. Enter the guest via `VMRUN`.
+3. When the guest writes to a read-only NPT page, AMD-V raises `#NPF` (`exit_code::NPF = 0x400`) with the write bit set in `exit_info_1` and the faulting GPA in `exit_info_2`.
+4. Split 1 GiB or 2 MiB leaf entries down to 4 KiB on demand, pop a 4 KiB scratch frame from `ScratchFramePool`, copy the golden page into it, remap that single NPT entry to `(scratch_hpa, PTE_PRESENT | PTE_WRITABLE | PTE_USER)`, push `(gpa, original_hpa, scratch_hpa)` onto the dirty list, and resume `VMRUN`.
 
-### Fast Reset Loop
+### Microsecond Reset Loop
 
-When the fuzz case reaches a stop condition (return breakpoint, `#PF`/`#GP`/`#UD` crash, Windows bugcheck entry point, timeout, or unexpected hardware access):
+When an iteration hits a stop condition (`VMMCALL(FUZZ_DONE)`, crash exception, fatal address, timeout, or gap):
 
-1. Walk the dirty list, restore every modified NPT entry back to `(original_hpa, read-only)`, and return scratch frames to the pool.
-2. Set `vmcb.control.tlb_control` to flush guest ASID translations (`3` when `FlushByAsid` is available, `1` otherwise).
-3. Restore the saved `Vmcb`, `GuestRegisters`, and `XSAVE` buffers, and recompute `vmcb.control.tsc_offset` so guest `RDTSC` restarts at the snapshot timestamp.
-4. Load the next mutated input and resume `VMRUN`.
+1. Walk the dirty list, revert modified NPT entries back to `(original_hpa, read-only)`, and return scratch frames to the pool. In Architecture B fuzzing, hot pages dirtied across consecutive runs stay mapped and copy golden bytes back in place.
+2. Set `vmcb.control.tlb_control` to flush guest ASID translations (`3` when the CPU supports `FlushByAsid`, `1` otherwise).
+3. Restore `Vmcb`, `GuestRegisters`, and `XSaveArea`, and recompute `vmcb.control.tsc_offset` so guest `RDTSC` restarts at the captured timestamp.
+4. Inject the next mutated input and resume `VMRUN`.
+
+---
+
+## Architecture B: Dedicated Bare-Metal Static-Snapshot Fuzzing OS
+
+Live pass-through snapshotting verifies real guests on real hardware, yet running a continuous fuzzing rig underneath a live Windows or Linux host still carries bare-metal hazards: Secure Boot and BitLocker conflicts, live PCIe DMA without an AMD-Vi IOMMU, disk state divergence, and cross-core synchronization overhead.
+
+Architecture B eliminates those hazards by separating snapshot capture from bare-metal fuzzing:
+
+1. **Capture once (`src/bin/capture-snapshot.rs` and `src/bin/qemu-capture.rs`)**: Boot a prepared Ubuntu 26.04 or Windows 11 guest in QEMU (or attach to any QEMU monitor socket), lock the target working set in RAM, pause at target entry, and export CPU state (`RIP`, `RSP`, GPRs, `CR0..CR4`, `EFER`, segments, `GDTR`/`IDTR`, `XSAVE`, and non-VMCB MSRs from QEMU's migration stream) plus sparse guest physical RAM into a portable `.bhs` (`BLOGSNAP` v2) file (`hypervisor/src/svm/static_snapshot.rs`).
+2. **Bundle or serve once (`src/bin/mk-fuzz-disk.rs`)**: Write the `.bhs` file to a raw partition on a self-contained UEFI disk (supporting snapshots larger than 4 GiB), embed small snapshots (`<= 512 MiB`) into a legacy BIOS disk, emit a VMware VMDK, or stage HTTP network-boot files for `fuzz-collect --serve`. On UEFI systems, `snapshot-loader.efi` reads the snapshot into RAM through firmware disk or HTTP drivers before handing off to the kernel, so the kernel needs no NVMe, SATA, or filesystem driver.
+3. **Fuzz lock-free across every physical core (`kernel/src/fuzz_os.rs` and `hypervisor/src/svm/fuzzer.rs`)**:
+   - The bare-metal kernel boots directly on the AMD machine with no live guest OS, no IOMMU requirement, safe COM1 probing on UART-less boards (`kernel/src/serial.rs`), and no active PCIe bus masters except the Intel 82574L (`e1000e`) NIC when you enable UDP reporting.
+   - `kernel/src/acpi.rs` parses `RSDP -> RSDT/XSDT -> MADT` to discover all physical cores and Local APIC IDs.
+   - `fuzz_os.rs` maps golden RAM directly from the preloaded chunks into shared read-only frames and backs every zero-filled page with one shared zero frame.
+   - Each core owns a private `FuzzWorker<2048, 2048>` with its own NPT pointing to the shared golden frames, a private 8 MiB `ScratchFramePool`, private `VMCB`/`HSAVE`/`MSRPM`/`IOPM`, a private `XorShift64Star` mutator, and a dedicated ASID. Workers share a lock-free corpus and coverage table (`corpus.rs`, `mutator.rs`).
+   - `fuzz_os.rs` wakes Application Processors through `ap_trampoline.rs` and `INIT-SIPI-SIPI` using a `<4 GiB` `ap_boot_cr3`, then runs parallel `VMRUN` fuzz loops with zero spinlocks on the hot path.
+   - Workers detect CPU crash exceptions (`#DE`, `#BP`, `#OF`, `#UD`, `#DF`, `#SS`, `#GP`, `#PF`), optional guest-OS-handled exceptions (`--pass-exceptions`, `exceptions.rs`), non-exception fatal routines (`fatal.rs`: `abort`, `panic`, `oops`, `KeBugCheckEx`, `__fastfail`, `UnhandledExceptionFilter`, `vfs_coredump`), sanitizer reports, and execution gaps (`mmio_bail`, `io_bail`, `idle`, `timeouts`, `dirty_limit`, `exit_limit`, `unsupported`).
 
 ---
 
 ## Critical Caveats and Failure Modes
 
-Combining transparent hardware pass-through with snapshotting introduces specific edge cases that the hypervisor must bound explicitly.
+Combining transparent pass-through virtualization with snapshotting creates specific boundaries that `blog_hv` addresses directly:
 
-### 1. Live PCIe DMA Corrupts Golden Snapshots
-
-NPT guards CPU memory accesses, not bus-mastering PCIe DMA. If a live NIC, NVMe/SATA controller, USB controller, or GPU writes to physical RAM after you mark guest pages read-only in NPT, the device silently overwrites your golden snapshot.
-
-- **Mitigation**: Separate snapshot capture from fuzzing (load a static RAM dump with no live pass-through devices attached), or quiesce DMA before freezing memory by disabling PCI bus mastering and blocking DMA through the AMD-Vi IOMMU.
-
-### 2. Disk and Filesystem State Divergence
-
-Rolling back RAM does not undo sectors already written to a physical drive. If a fuzz case flushes pagefile blocks, registry hives, or log files to a passed-through disk, subsequent resets leave the OS with stale filesystem metadata against mutated disk contents.
-
-- **Mitigation**: Enable `IOIO_PROT` and unmap MMIO ranges in NPT as soon as a fuzzing loop begins. Abort and reset any fuzz case that attempts hardware I/O. If the target parser reads input chunks through an OS file API, hook that API with a breakpoint and serve bytes directly from the fuzzer's in-memory buffer.
-
-### 3. External Interrupts and OS Watchdog Timers
-
-Live hardware IRQs break fuzzing determinism and invoke OS interrupt handlers whose device state no longer matches the snapshot. Meanwhile, unchecked wall-clock jumps across thousands of resets trigger Windows watchdog bugchecks (`CLOCK_WATCHDOG_TIMEOUT`, `DPC_WATCHDOG_VIOLATION`).
-
-- **Mitigation**: Keep fuzzing windows short (microseconds to a few milliseconds around the target parser), suppress or intercept external interrupts during the fuzz slice, enforce an instruction or cycle timeout, and reset `vmcb.control.tsc_offset` before each iteration.
-
-### 4. Non-Resident (Paged-Out) Guest Memory
-
-Windows aggressively trims user-mode code and data pages to the pagefile. Once you cut off disk access inside the fuzz loop, a guest `#PF` on a paged-out virtual address cannot complete.
-
-- **Mitigation**: Pre-fault the target's working set before snapshotting—run one valid corpus input through the parser and lock critical allocations (`VirtualLock`) right before invoking the snapshot `VMMCALL`. Treat remaining not-present `#PF` exits during fuzzing as either case aborts or signals to fault those addresses into an updated snapshot.
-
-### 5. QEMU TCG vs. Bare-Metal AMD Hardware
-
-Testing under QEMU's software emulator (TCG) introduces two constraints that appeared during baseline bring-up:
-
-- Default `qemu64` in QEMU TCG advertises `SVM=true`, `NPT=false`, and `NRIP_SAVE=false`. Testing NPT paths under QEMU requires `-cpu qemu64,+npt` (or KVM nested virtualization / bare-metal AMD hardware).
-- Because QEMU TCG lacks `NRIP_SAVE`, every instruction intercept handler must retain an explicit instruction-length fallback in `Vm::advance_rip` (`hypervisor/src/svm/mod.rs`).
-
-### 6. Multi-Core (SMP) Support
-
-`blog_hv` boots multi-core guests natively up to 16 logical CPUs (`MAX_VCPUS = 16`):
-
-- **CPU Topology Discovery**: `uefi-loader` queries `EFI_MP_SERVICES_PROTOCOL` before `ExitBootServices` to enumerate logical processors and initial APIC IDs, allocating per-vCPU `HSAVE`, host/guest `VMCB`, 64 KiB host stacks, and `VcpuRuntime` slots inside a 48 MiB `<4 GiB` `EfiReservedMemoryType` arena.
-- **Cold & Warm AP Bring-Up**: `uefi-loader` installs a position-independent 16/32/64-bit trampoline in a `<1 MiB` reserved page (`hypervisor/src/svm/ap_trampoline.rs`) and unmaps xAPIC `0xFEE0_0000` in NPT (while intercepting `MSR_X2APIC_ICR` `0x830` in `MSRPM`). Cold APs redirect their first `SIPI` to the trampoline and enter AMD-V guest mode at the OS's real-mode vector (`VV:0000`). Already-virtualized APs (such as after OVMF `ExitBootServices`) receive a virtual `INIT` delivered over an edge-triggered NMI (avoiding AMD-V's latched hardware `INIT` loop), retire the physical NMI via `HostDescriptorTables.idt[2]` (`ack_host_nmi`), and re-initialize their VMCB on the OS's `SIPI`. Once every post-`ExitBootServices` AP enables `EFER.LME`, `blog_hv` restores 1:1 xAPIC pass-through at `0xFEE0_0000`.
-- **Live Snapshots with Several CPUs** (`uefi-loader/src/hold.rs`): From `CAPTURE` to `RELEASE`, only the capturing CPU runs. The hypervisor stops every other CPU with an NMI and keeps it waiting, while interrupts stay pending in the local APIC. A device access, an `HLT` or `MWAIT`, or an iteration longer than about two seconds ends the snapshot early; the guest then keeps its current memory, and its next `RESTORE` returns `u64::MAX`. After each `RESTORE`, the hypervisor programs the local APIC timer again if the guest had changed it.
-
-### 7. Architecture B: Dedicated Bare-Metal Static-Snapshot Fuzzing OS
-
-Live transparent OS pass-through (`uefi-loader/`) lets you boot full Ubuntu and Windows guests on real or nested AMD hardware, yet running a continuous fuzzing rig underneath a live Windows or Linux host still carries bare-metal constraints (Secure Boot/BitLocker, live PCIe DMA corruption without an AMD-Vi IOMMU, disk state divergence, and cross-core synchronization).
-
-Architecture B eliminates every one of those bare-metal constraints by splitting snapshot capture from bare-metal execution:
-
-1. **Capture Once (`src/bin/capture-snapshot.rs`)**: Boot the golden Ubuntu 26.04 or Windows 11 image inside QEMU or VMware, lock the target working set in RAM, pause at target entry, and export CPU state (`RIP`, `RSP`, `GPRs`, `CR0..CR4`, `EFER`, segments, `GDTR`/`IDTR`, `XSAVE`) plus sparse guest physical RAM into a portable `.bhs` (`BLOGSNAP`) file (`hypervisor/src/svm/static_snapshot.rs`).
-2. **Bundle Once (`src/bin/mk-fuzz-disk.rs`)**: Place the `.bhs` snapshot on a raw partition of a self-contained UEFI disk, or embed it as a `bootloader` 0.11 ramdisk in a BIOS disk when it is small (`blog_hv-fuzz-uefi.img`, `blog_hv-fuzz-bios.img`, `blog_hv-fuzz-uefi.vmdk`). On UEFI machines, `snapshot-loader.efi` reads the snapshot into RAM through the firmware's disk drivers before the kernel starts, so the kernel needs no NVMe, SATA, or filesystem driver.
-3. **Fuzz Lock-Free Across Every Bare-Metal Core (`kernel/src/fuzz_os.rs` & `hypervisor/src/svm/fuzzer.rs`)**:
-   - The bare-metal kernel boots directly on the AMD fuzzing machine (no live Windows or Linux OS, no active PCIe bus masters except the network card if you turn on reports, no IOMMU required, and safe COM1 probing on UART-less boards in `kernel/src/serial.rs`).
-   - `kernel/src/acpi.rs` parses `RSDP -> RSDT/XSDT -> MADT` to discover all bare-metal logical CPUs and Local APIC IDs.
-   - `fuzz_os.rs` maps golden guest RAM as shared read-only frames, directly where `snapshot-loader.efi` (UEFI) or the bootloader (BIOS) placed it. One zeroed frame backs every zero-filled page.
-   - Each physical core owns a private `FuzzWorker<2048, 2048>` with its own read-only NPT mapped to the shared golden frames, a private 8 MiB `ScratchFramePool`, a private `VMCB`/`HSAVE`/`MSRPM`/`IOPM`, a private `XorShift64Star` mutator, and a dedicated ASID. The workers share one corpus and one record of reached code, both without locks.
-   - `fuzz_os.rs` wakes Application Processors through `ap_trampoline.rs` + `INIT-SIPI-SIPI` using a `<4 GiB` `ap_boot_cr3` and runs lock-free parallel `VMRUN` fuzz loops across every core with zero spinlocks on the hot path.
-   - Every worker intercepts crash exceptions (`#DE`, `#BP`, `#OF`, `#UD`, `#DF`, `#SS`, `#GP`, `#PF`), `IOIO_PROT`, `MSR_PROT`, `CPUID`, `HLT`, `SHUTDOWN`, and `VMMCALL(FUZZ_DONE)`, reports each distinct crash with its registers and full input, and resets CoW dirty pages back to golden in microseconds.
+1. **Live PCIe DMA corrupts golden RAM**: NPT guards CPU accesses, not bus-mastering PCIe DMA. Architecture B removes all live pass-through devices during fuzzing; in live pass-through mode (`uefi-loader/src/hold.rs`), `SNAPSHOT_RELEASE` writes back only bytes the guest changed so concurrent disk completions survive beside them.
+2. **Disk and filesystem state divergence**: Rolling back RAM does not undo sectors already written to a disk. Both fuzzing modes enable `IOIO_PROT` and bail out on device I/O; live mode ends the snapshot early if the guest accesses hardware before release.
+3. **External interrupts and watchdog timers**: Live IRQs break determinism, and abrupt wall-clock leaps trigger watchdogs (`CLOCK_WATCHDOG_TIMEOUT`, `DPC_WATCHDOG_VIOLATION`). Live snapshots mask external interrupts until release, hide the TSC-deadline timer in `CPUID`, enforce per-iteration (~2 s) and total (~10 s) limits, and adjust `vmcb.control.tsc_offset` on every restore.
+4. **Paged-out guest memory**: Windows and Linux trim cold pages to swap or pagefiles. Target harnesses run a warm-up pass and lock memory (`mlockall` / `VirtualLock`) before capture; full-RAM captures (`--full` / `--sanitize`) keep OS pages resident so `--pass-exceptions` can resolve benign faults inside the snapshot.
+5. **QEMU TCG vs. nested KVM and bare-metal AMD hardware**: QEMU TCG's default `qemu64` CPU advertises `SVM=true`, `NPT=false`, and `NRIP_SAVE=false`. Running NPT paths under TCG requires `-cpu qemu64,+npt`, and `Vm::advance_rip` (`hypervisor/src/svm/mod.rs`) keeps explicit instruction-length fallbacks whenever `NRIP_SAVE` is absent.
 
 ---
 
-## Phased Implementation Roadmap
+## Phased Implementation Status
 
-1. **Phase 1 — Host Memory & NPT Upgrades** *(Implemented & Verified)*
-   - Replaced linear `BootInfoFrameAllocator` in `kernel/src/memory.rs` with a free-capable physical frame allocator supporting `FrameDeallocator`, contiguous multi-frame allocations, and `ScratchFramePool` in `hypervisor/src/utils/mod.rs`.
-   - Added 2 MiB and 1 GiB page support, `identity_map_range` / `identity_map_range_2m`, on-demand huge-page splitting (`1 GiB -> 2 MiB -> 4 KiB`), `set_writable`, `remap_4k`, `unmap_4k`, `unmap_range`, `write_protect_all_leaves`, and `translate_gva_to_gpa` in `hypervisor/src/svm/paging.rs`.
-2. **Phase 2 — Pass-Through VMCB & `EFER.SVME` Shadowing** *(Implemented & Verified)*
-   - Added 8 KiB `Msrpm`, 12 KiB `Iopm`, and 4 KiB `XSaveArea` in `hypervisor/src/svm/vmcb.rs` plus `IA32_EFER` read/write shadowing, filtered host `CPUID` pass-through (masking `SVM`, `CPUID.1.ECX[31]`, and outer paravirtual leaves `0x4000_0000..=0x4000_FFFF`), and `ack_host_nmi` in `hypervisor/src/svm/passthrough.rs`.
-   - Added `FXSAVE64`/`XSAVE64`-preserving `svm_vmrun_xsave` and live-state `svm_capture_and_launch` in `hypervisor/src/svm/vmrun.rs` using `extern "sysv64"`.
-   - Added `kernel::init_hypervisor_only()` in `kernel/src/lib.rs` to release host PIC/PIT/keyboard ownership when running pass-through guests.
-3. **Phase 3 — Multicore (SMP) UEFI Chainloader & Transparent OS Boot** *(Implemented & Verified)*
-   - Built `uefi-loader/` (`x86_64-unknown-uefi`, using `r-efi`) with full SMP AP bring-up (`ap_trampoline.rs`, `lapic.rs`), a 48 MiB `<4 GiB` `EfiReservedMemoryType` arena, private host `CR3`/`GDT`/`IDT`/`RSP`, `GetMemoryMap` and `ExitBootServices` hooks, and 1:1 NPT isolation.
-   - Verified 4-vCPU boots under nested KVM for Ubuntu 26.04.1 LTS Server, Ubuntu 26.04.1 LTS Desktop (GNOME), and Windows 11 Enterprise 25H2 (`bootmgfw.efi` -> `winload.efi` -> `ntoskrnl.exe` with all 4 vCPUs active inside AMD-V).
-   - Added `src/bin/mk-uefi-disk.rs` to emit raw GPT FAT32 (`target/boot_media/blog_hv-uefi.img`) and VMware Workstation VMDK (`target/boot_media/blog_hv-uefi.vmdk`) boot media. See [VMWARE_AND_TESTING_GUIDE.md](VMWARE_AND_TESTING_GUIDE.md).
-4. **Phase 4 — Multicore Snapshot Fuzzing & Architecture B Bare-Metal Fuzzer** *(Implemented & Verified)*
-   - Implemented `SnapshotEngine` in `hypervisor/src/svm/snapshot.rs` with zero-copy NPT write-protection, on-demand huge-page splitting, `#NPF` Copy-on-Write page faulting, dirty-list tracking, CoW-safe `inject_guest_bytes`, `tsc_offset` restoration, ASID TLB flushing, commit-on-release, `IOIO_PROT` hardware I/O bailout, and `arm_static` for pre-mapped static snapshots.
-   - Added live snapshots for multicore guests in `uefi-loader/src/runtime.rs` and `uefi-loader/src/hold.rs`, which runs only the capturing CPU until the release.
-   - Implemented Architecture B: portable `.bhs` (`BLOGSNAP`) static snapshot format (`hypervisor/src/svm/static_snapshot.rs`), lock-free per-core `FuzzWorker` (`hypervisor/src/svm/fuzzer.rs`), `no_std` ACPI `MADT` SMP discovery (`kernel/src/acpi.rs`), dedicated bare-metal fuzzing OS (`kernel/src/fuzz_os.rs`), and host capture/bundling/runner CLI tools (`capture-snapshot`, `mk-fuzz-disk`, `qemu-fuzz`, `tools/ubuntu_fuzz_target.c`).
-   - Verified end-to-end across all three execution tiers: `kernel/src/svm.rs` single-core snapshot demo, live 4-vCPU Ubuntu 26.04 Linux 7.0 guests (`tools/guest_snapshot_probe.c`), and Architecture B 4-core bare-metal static-snapshot fuzzing on both the synthetic parser target and a real Ring-3 Ubuntu 26.04 Linux 7.0 userland ELF snapshot (`snapshots/ubuntu_target.bhs`).
-   - Extended the fuzzer for real targets: exact replay of a saved input (`qemu-fuzz --replay`, `qemu-debug`), crashes without a CPU exception (`fatal.rs`), exceptions that the guest OS handles (`--pass-exceptions`), sanitizer builds of all four targets, seeds, dictionaries, and coverage feedback (`corpus.rs`, `mutator.rs`), and reports and boot over a network (`hypervisor/src/net/`, `kernel/src/e1000e.rs`, `fuzz-collect`). The [testing guide](VMWARE_AND_TESTING_GUIDE.md#architecture-b-bare-metal-static-snapshot-fuzzing-workflow) explains each of them.
+1. **Phase 1 — Host Memory and NPT Upgrades** *(Implemented and Verified)*
+   - Replaced linear `BootInfoFrameAllocator` in `kernel/src/memory.rs` with a free-capable physical frame allocator supporting `FrameDeallocator`, contiguous multi-frame allocations, and `ScratchFramePool` (`hypervisor/src/utils/mod.rs`).
+   - Added 2 MiB and 1 GiB page support, `identity_map_range` / `identity_map_range_2m`, on-demand huge-page splitting (`1 GiB -> 2 MiB -> 4 KiB`), `set_writable`, `remap_4k`, `unmap_4k`, `unmap_range`, `write_protect_all_leaves`, and `translate_gva_to_gpa` (`hypervisor/src/svm/paging.rs`).
+2. **Phase 2 — Pass-Through VMCB and `EFER.SVME` Shadowing** *(Implemented and Verified)*
+   - Added 8 KiB `Msrpm`, 12 KiB `Iopm`, and 4 KiB `XSaveArea` (`hypervisor/src/svm/vmcb.rs`), plus `IA32_EFER` read/write shadowing, filtered host `CPUID` pass-through, and `ack_host_nmi` (`hypervisor/src/svm/passthrough.rs`).
+   - Added `FXSAVE64`/`XSAVE64`-preserving `svm_vmrun_xsave` and live-state `svm_capture_and_launch` (`hypervisor/src/svm/vmrun.rs`).
+   - Added `kernel::init_hypervisor_only()` (`kernel/src/lib.rs`) to release host PIC/PIT/keyboard ownership.
+3. **Phase 3 — Multicore (SMP) UEFI Chainloader and Transparent OS Boot** *(Implemented and Verified)*
+   - Built `uefi-loader/` (`x86_64-unknown-uefi`, using `r-efi`) with SMP AP bring-up (`ap_trampoline.rs`, `lapic.rs`), a 48 MiB `<4 GiB` `EfiReservedMemoryType` arena, private host `CR3`/`GDT`/`IDT`/`RSP`, `GetMemoryMap` and `ExitBootServices` hooks, and 1:1 NPT isolation.
+   - Verified 4-vCPU boots under nested KVM for Ubuntu 26.04.1 LTS Server, Ubuntu 26.04.1 LTS Desktop (GNOME), and Windows 11 Enterprise 25H2 (`bootmgfw.efi` -> `winload.efi` -> `ntoskrnl.exe`).
+   - Added `src/bin/mk-uefi-disk.rs` to generate raw GPT FAT32 (`target/boot_media/blog_hv-uefi.img`) and VMware VMDK (`target/boot_media/blog_hv-uefi.vmdk`) boot media.
+4. **Phase 4 — Multicore Snapshot Fuzzing and Architecture B Bare-Metal Fuzzer** *(Implemented and Verified)*
+   - Implemented `SnapshotEngine` (`hypervisor/src/svm/snapshot.rs`) and live multicore CPU parking (`uefi-loader/src/hold.rs`, `uefi-loader/src/runtime.rs`).
+   - Built Architecture B: `.bhs` v2 format (`static_snapshot.rs`), `snapshot-loader.efi` disk and HTTP loader, ACPI `MADT` core discovery (`kernel/src/acpi.rs`), bare-metal `fuzz_os.rs`, and lock-free `FuzzWorker` (`fuzzer.rs`).
+   - Added full parser-fuzzing workflows across all four targets (`linux-user`, `linux-kernel`, `windows-user`, `windows-kernel`): automated capture (`qemu-capture`), live rollback testing (`qemu-live-test`), exact crash replay (`qemu-fuzz --replay`), interactive GDB replay (`qemu-debug`), non-exception fatal crash detection (`fatal.rs`), guest OS exception forwarding (`exceptions.rs`), sanitizers (`--sanitize`, `build-kasan-kernel`), seeds, dictionaries, and coverage feedback (`corpus.rs`, `mutator.rs`), plus UDP reporting and HTTP network boot (`hypervisor/src/net/`, `kernel/src/e1000e.rs`, `fuzz-collect`). See [VMWARE_AND_TESTING_GUIDE.md](VMWARE_AND_TESTING_GUIDE.md#architecture-b-bare-metal-static-snapshot-fuzzing-workflow).
 5. **Phase 5 — Interactive Hypervisor Debugging** *(Planned)*
-   - Build live GDB-style kernel and userland debugging on top of the verified snapshotting facilities; see [INTERACTIVE_DEBUGGING.md](INTERACTIVE_DEBUGGING.md).
+   - Implement live ring `-1` GDB debugging on top of the snapshotting primitives; see [INTERACTIVE_DEBUGGING.md](INTERACTIVE_DEBUGGING.md).
