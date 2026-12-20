@@ -5,12 +5,13 @@
 //!
 //! Optional CLI arguments:
 //! - `--target <path>`: write `\EFI\blog_hv\target.txt` line 1
-//! - `--opts <cmdline>`: write `\EFI\blog_hv\target.txt` line 2
+//! - `--opts <cmdline>`: write `\EFI\blog_hv\target.txt` line 2; needs `--target`
+//! - `--out-dir <dir>`: write the images there instead of `target/boot_media`
 
 use std::{
     env,
     fs::{self, OpenOptions},
-    io::{Cursor, Seek, SeekFrom, Write},
+    io::{self, Cursor, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Command, ExitCode},
 };
@@ -20,10 +21,15 @@ const DISK_SIZE_MIB: u64 = 64;
 const ESP_START_LBA: u64 = 2048; // 1 MiB aligned
 const ESP_SIZE_MIB: u64 = 60;
 
+const USAGE: &str =
+    "Usage: mk-uefi-disk [--target <efi_path> [--opts <cmdline>]] [--out-dir <dir>]";
+
 fn main() -> ExitCode {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let args: Vec<String> = env::args().collect();
     let mut target_override: Option<String> = None;
     let mut opts_override: Option<String> = None;
+    let mut out_dir = root.join("target").join("boot_media");
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -35,15 +41,21 @@ fn main() -> ExitCode {
                 opts_override = Some(args[i + 1].clone());
                 i += 2;
             }
+            "--out-dir" if i + 1 < args.len() => {
+                out_dir = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
             other => {
-                eprintln!("Unknown argument: {other}");
-                eprintln!("Usage: mk-uefi-disk [--target <efi_path>] [--opts <cmdline>]");
+                eprintln!("Unknown argument: {other}\n{USAGE}");
                 return ExitCode::from(2);
             }
         }
     }
+    if opts_override.is_some() && target_override.is_none() {
+        eprintln!("--opts has no effect without --target\n{USAGE}");
+        return ExitCode::from(2);
+    }
 
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let uefi_manifest = root.join("uefi-loader").join("Cargo.toml");
 
     println!("[1/4] Building uefi-loader (x86_64-unknown-uefi, release)...");
@@ -71,8 +83,7 @@ fn main() -> ExitCode {
         .join("uefi-loader.efi");
     let efi_bytes = fs::read(&efi_bin).expect("failed to read uefi-loader.efi");
 
-    let out_dir = root.join("target").join("boot_media");
-    fs::create_dir_all(&out_dir).expect("failed to create target/boot_media");
+    fs::create_dir_all(&out_dir).expect("failed to create the output directory");
     let raw_img = out_dir.join("blog_hv-uefi.img");
     let vmdk_img = out_dir.join("blog_hv-uefi.vmdk");
 
@@ -117,6 +128,8 @@ fn main() -> ExitCode {
         "[4/4] Converting GPT image to VMware Workstation VMDK at {}...",
         vmdk_img.display()
     );
+    // A failed conversion must not leave an older hypervisor in the VMDK.
+    let _ = fs::remove_file(&vmdk_img);
     let conv = Command::new("qemu-img")
         .args([
             "convert",
@@ -135,13 +148,19 @@ fn main() -> ExitCode {
             println!("  VMware VMDK:   {}", vmdk_img.display());
             ExitCode::SUCCESS
         }
-        Ok(st) => {
-            eprintln!("qemu-img failed with exit code {:?}", st.code());
-            ExitCode::from(1)
-        }
-        Err(e) => {
-            eprintln!("Warning: qemu-img unavailable ({e}); raw image created at {}", raw_img.display());
+        // QEMU boots the raw image, so only VMware users need `qemu-img`.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            eprintln!(
+                "Warning: qemu-img is not installed, so there is no VMDK for VMware. QEMU can boot {}.",
+                raw_img.display()
+            );
             ExitCode::SUCCESS
+        }
+        failed => {
+            let _ = fs::remove_file(&vmdk_img);
+            let why = failed.map_or_else(|e| e.to_string(), |status| status.to_string());
+            eprintln!("qemu-img could not create {}: {why}", vmdk_img.display());
+            ExitCode::FAILURE
         }
     }
 }

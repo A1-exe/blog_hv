@@ -6,7 +6,7 @@
 
 use core::fmt::{self, Write};
 use spin::Mutex;
-use x86_64::instructions::port::Port;
+use x86_64::instructions::{interrupts::without_interrupts, port::Port};
 
 const COM1_BASE: u16 = 0x3F8;
 static SERIAL_LOCK: Mutex<()> = Mutex::new(());
@@ -62,8 +62,13 @@ impl Write for SerialWriter {
 
 #[doc(hidden)]
 pub fn _print(args: fmt::Arguments) {
-    let _guard = SERIAL_LOCK.lock();
-    let _ = SerialWriter.write_fmt(args);
+    // The loader prints from inside the guest, and the `#VMEXIT` handlers print from
+    // the host. An interrupt that exits to the host while the guest holds the lock
+    // would leave the host waiting for it on the same core forever.
+    without_interrupts(|| {
+        let _guard = SERIAL_LOCK.lock();
+        let _ = SerialWriter.write_fmt(args);
+    });
 }
 
 #[macro_export]

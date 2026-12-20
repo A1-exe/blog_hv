@@ -201,9 +201,70 @@ pub unsafe fn install_get_memory_map_hook(
     }
 }
 
-/// Query the UEFI memory map to find the highest physical address reported by
-/// firmware (RAM + reserved + MMIO).
-pub fn query_max_physical_address(bs: *mut BootServices) -> u64 {
+/// Most separate RAM ranges that [`RamRanges`] can hold.
+const MAX_RAM_RANGES: usize = 256;
+
+/// Physical address ranges that firmware reports as RAM.
+///
+/// Every other address may belong to a device, whose registers a snapshot must not copy.
+#[derive(Clone, Copy)]
+pub struct RamRanges {
+    ranges: [(u64, u64); MAX_RAM_RANGES],
+    len: usize,
+}
+
+impl RamRanges {
+    /// Read the RAM ranges from the UEFI memory map.
+    pub fn from_firmware(bs: *mut BootServices) -> Option<Self> {
+        let mut ram = Self {
+            ranges: [(0, 0); MAX_RAM_RANGES],
+            len: 0,
+        };
+        let mut complete = true;
+        for_each_ram_descriptor(bs, |start, end| complete &= ram.add(start, end))?;
+        complete.then_some(ram)
+    }
+
+    /// Add `[start, end)`, joining it with the ranges it touches.
+    /// Return `false` if no slot is left.
+    fn add(&mut self, mut start: u64, mut end: u64) -> bool {
+        let mut i = 0;
+        while i < self.len {
+            let (s, e) = self.ranges[i];
+            if start <= e && s <= end {
+                start = start.min(s);
+                end = end.max(e);
+                self.len -= 1;
+                self.ranges[i] = self.ranges[self.len];
+                // The larger range may now touch one that was checked earlier.
+                i = 0;
+            } else {
+                i += 1;
+            }
+        }
+        if self.len == MAX_RAM_RANGES {
+            return false;
+        }
+        self.ranges[self.len] = (start, end);
+        self.len += 1;
+        true
+    }
+
+    /// Return whether `address` lies in RAM.
+    pub fn contains(&self, address: u64) -> bool {
+        self.ranges[..self.len]
+            .iter()
+            .any(|&(start, end)| (start..end).contains(&address))
+    }
+
+    /// Return the end of the highest range.
+    pub fn end(&self) -> u64 {
+        self.ranges[..self.len].iter().map(|&(_, end)| end).max().unwrap_or(0)
+    }
+}
+
+/// Call `f` with the start and end of every RAM descriptor in the UEFI memory map.
+fn for_each_ram_descriptor(bs: *mut BootServices, mut f: impl FnMut(u64, u64)) -> Option<()> {
     let mut map_size = 0usize;
     let mut map_key = 0usize;
     let mut desc_size = 0usize;
@@ -221,21 +282,16 @@ pub fn query_max_physical_address(bs: *mut BootServices) -> u64 {
 
     // Allocate a temporary buffer with generous slack for extra descriptors.
     let alloc_bytes = map_size.saturating_add(desc_size.saturating_mul(16)).max(16384);
-    let pages = (alloc_bytes + 4095) / 4096;
+    let pages = alloc_bytes.div_ceil(PAGE_SIZE);
     let mut buf_addr: PhysicalAddress = 0;
     let status = unsafe {
-        ((*bs).allocate_pages)(
-            efi::ALLOCATE_ANY_PAGES,
-            efi::LOADER_DATA,
-            pages,
-            &mut buf_addr,
-        )
+        ((*bs).allocate_pages)(efi::ALLOCATE_ANY_PAGES, efi::LOADER_DATA, pages, &mut buf_addr)
     };
     if status != Status::SUCCESS {
-        return 4 * 1024 * 1024 * 1024;
+        return None;
     }
 
-    map_size = pages * 4096;
+    map_size = pages * PAGE_SIZE;
     let status = unsafe {
         ((*bs).get_memory_map)(
             &mut map_size,
@@ -245,16 +301,11 @@ pub fn query_max_physical_address(bs: *mut BootServices) -> u64 {
             &mut desc_ver,
         )
     };
-
-    let mut max_addr: u64 = 4 * 1024 * 1024 * 1024; // minimum 4 GiB (covers LAPIC, IOAPIC, OVMF flash)
-    const INITIAL_MAP_CAP: u64 = 64 * 1024 * 1024 * 1024; // cap initial 2 MiB map at 64 GiB; higher MMIO maps on demand
-    if status == Status::SUCCESS && desc_size >= core::mem::size_of::<MemoryDescriptor>() {
-        let mut offset = 0usize;
-        let ptr = buf_addr as *const u8;
-        while offset + desc_size <= map_size {
-            let desc = unsafe { &*(ptr.add(offset) as *const MemoryDescriptor) };
-            // Ignore firmware MMIO/high-hole descriptors when sizing RAM identity maps.
-            let is_ram_like = matches!(
+    let ok = status == Status::SUCCESS && desc_size >= core::mem::size_of::<MemoryDescriptor>();
+    if ok {
+        for offset in (0..map_size / desc_size).map(|i| i * desc_size) {
+            let desc = unsafe { &*((buf_addr as usize + offset) as *const MemoryDescriptor) };
+            if matches!(
                 desc.r#type,
                 efi::CONVENTIONAL_MEMORY
                     | efi::BOOT_SERVICES_CODE
@@ -265,19 +316,12 @@ pub fn query_max_physical_address(bs: *mut BootServices) -> u64 {
                     | efi::RUNTIME_SERVICES_DATA
                     | efi::ACPI_RECLAIM_MEMORY
                     | efi::ACPI_MEMORY_NVS
-            );
-            if is_ram_like {
-                let end = desc
-                    .physical_start
-                    .saturating_add(desc.number_of_pages.saturating_mul(4096));
-                if end > max_addr && end <= INITIAL_MAP_CAP {
-                    max_addr = end;
-                }
+            ) {
+                let bytes = desc.number_of_pages.saturating_mul(PAGE_SIZE as u64);
+                f(desc.physical_start, desc.physical_start.saturating_add(bytes));
             }
-            offset += desc_size;
         }
     }
-
     let _ = unsafe { ((*bs).free_pages)(buf_addr, pages) };
-    max_addr
+    ok.then_some(())
 }

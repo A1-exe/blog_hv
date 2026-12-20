@@ -215,11 +215,23 @@ int main(void) {
         0x99AABBCCDDEEFF00ULL
     };
     uint64_t xmm_check[2] __attribute__((aligned(16))) = {0, 0};
+    /* The upper halves of the AVX registers live outside the FXSAVE area. */
+    static const uint64_t ymm_golden[4] __attribute__((aligned(32))) = {
+        0x0101010101010101ULL, 0x0202020202020202ULL,
+        0x0303030303030303ULL, 0x0404040404040404ULL
+    };
+    uint64_t ymm_check[4] __attribute__((aligned(32))) = {0, 0, 0, 0};
+    const int has_avx = __builtin_cpu_supports("avx");
+    printf("[PROBE] AVX usable in this guest: %s\n", has_avx ? "yes" : "no");
 
     printf("[PROBE] Capturing live Linux userspace+kernel snapshot (%zu locked pages + XMM7)...\n", NUM_PAGES);
 
     /* Load golden 128-bit pattern into XMM7 right before capture. */
     __asm__ volatile ("movdqa %0, %%xmm7" :: "m"(xmm_golden) : "xmm7");
+
+    if (has_avx) {
+        __asm__ volatile ("vmovdqa %0, %%ymm6" :: "m"(ymm_golden) : "xmm6");
+    }
 
     /* Capture snapshot right here! Returns 0 on initial capture, 1..TARGET_RESETS on restore. */
     uint64_t iter = vmmcall_capture();
@@ -227,11 +239,25 @@ int main(void) {
     /* === SNAPSHOT RESUME POINT === */
     /* Immediately read back XMM7 before any libc call can touch vector registers. */
     __asm__ volatile ("movdqa %%xmm7, %0" : "=m"(xmm_check) :: "memory");
+    if (iter == UINT64_MAX) {
+        printf("[PROBE] FAIL: the hypervisor refused the capture\n");
+        return finish(10);
+    }
     if (xmm_check[0] != xmm_golden[0] || xmm_check[1] != xmm_golden[1]) {
         printf("[PROBE] FAIL: XMM7 corrupted on iter %lu (got 0x%016lx / 0x%016lx)\n",
                (unsigned long)iter, (unsigned long)xmm_check[0], (unsigned long)xmm_check[1]);
         vmmcall_release();
         return finish(8);
+    }
+
+    if (has_avx) {
+        __asm__ volatile ("vmovdqa %%ymm6, %0" : "=m"(ymm_check) :: "memory");
+        if (memcmp(ymm_check, ymm_golden, sizeof(ymm_golden)) != 0) {
+            vmmcall_release();
+            printf("[PROBE] FAIL: YMM6 corrupted on iter %lu (upper half 0x%016lx / 0x%016lx)\n",
+                   (unsigned long)iter, (unsigned long)ymm_check[2], (unsigned long)ymm_check[3]);
+            return finish(9);
+        }
     }
 
     /* Every restore MUST see the exact golden values in RAM and on the stack! */
@@ -262,6 +288,9 @@ int main(void) {
             slot[1] = ~slot[1];
         }
         __asm__ volatile ("pxor %%xmm7, %%xmm7" ::: "xmm7");
+        if (has_avx) {
+            __asm__ volatile ("vxorps %%ymm6, %%ymm6, %%ymm6" ::: "xmm6");
+        }
         /* Roll back entire Linux VM state (CPU + NPT RAM + FPU/SSE + TSC) to vmmcall_capture()! */
         vmmcall_restore();
         /* Unreachable if restore succeeded */

@@ -92,7 +92,10 @@ dependencies = [
  "gpt",
  "hypervisor",
  "kernel",
+ "libc",
  "ovmf-prebuilt",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

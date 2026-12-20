@@ -8,6 +8,8 @@ fn main() {
 
     // specify output paths
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    // The bootloader crate stages images in TMPDIR; keep them on the real disk.
+    env::set_var("TMPDIR", &out_dir);
     let uefi_path = out_dir.join("blog_os-uefi.img");
     let bios_path = out_dir.join("blog_os-bios.img");
 

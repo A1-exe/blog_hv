@@ -1,23 +1,24 @@
 //! Multicore (SMP) hypervisor runtime, AP startup entry, xAPIC/x2APIC
-//! `INIT-SIPI-SIPI` interception, NMI snapshot rendezvous, and `#VMEXIT` loop.
+//! `INIT-SIPI-SIPI` interception, snapshot holds, and `#VMEXIT` loop.
 
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use hypervisor::svm::{
     SvmCapabilities,
     lapic::{
-        DecodedIcr, IcrDeliveryMode, IcrShorthand, LapicMmioOp, decode_lapic_mmio,
-        send_nmi_all_excluding_self, send_nmi_to_apic, write_guest_gpr32, xapic_read, xapic_write,
+        DecodedIcr, IcrDeliveryMode, IcrShorthand, LapicMmioOp, LapicTimerSnapshot,
+        decode_lapic_mmio, send_nmi_all_excluding_self, send_nmi_to_apic, write_guest_gpr32, xapic_read, xapic_write,
     },
+    live_registers::LiveRegisters,
     paging::{
-        NPT_RW_FLAGS, PAGE_SIZE_2M, make_gb_range_writable, map_2m, map_4k, translate_gpa_to_hpa,
+        NPT_RW_FLAGS, PAGE_SIZE_2M, map_2m, map_4k, translate_gpa_to_hpa,
         translate_gva_to_gpa,
     },
     passthrough::{
         CpuidFilter, MsrExitResult, ack_host_nmi, handle_efer_msr_exit, handle_passthrough_cpuid,
         init_real_mode_ap_vmcb, inject_ud,
     },
-    snapshot::{HYPERCALL_PING_REPLY, SnapshotEngine, decode_hypercall, hypercall},
+    snapshot::{HYPERCALL_PING_REPLY, SnapshotEngine, SnapshotError, decode_hypercall, hypercall},
     vmcb::{
         GuestRegisters, LAPIC_ICR_HIGH_OFFSET, LAPIC_ICR_LOW_OFFSET, MSR_VM_HSAVE_PA,
         MSR_X2APIC_ICR, Vmcb, XSaveArea, event_inj, exit_code, npf_info1,
@@ -28,8 +29,9 @@ use hypervisor::utils::ScratchFramePool;
 use spin::Mutex;
 use x86_64::{PhysAddr, registers::model_specific::Msr};
 
+use crate::hold;
 use crate::hv_println;
-use crate::memmap::ReservedArena;
+use crate::memmap::{RamRanges, ReservedArena};
 use crate::serial;
 
 /// Maximum logical CPUs supported simultaneously under SMP AMD-V.
@@ -37,11 +39,6 @@ pub const MAX_VCPUS: usize = 16;
 /// Maximum tracked dirty pages and scratch frames for live OS snapshotting (8 MiB).
 pub const SNAPSHOT_MAX_DIRTY: usize = 2048;
 pub const SNAPSHOT_POOL_CAP: usize = 2048;
-
-/// Rendezvous operations broadcast across all online vCPUs via NMI.
-const REND_CAPTURE: u8 = 1;
-const REND_RESTORE: u8 = 2;
-const REND_RELEASE: u8 = 3;
 
 /// Virtual INIT/SIPI re-initialization state for already-virtualized APs.
 const AP_REINIT_IDLE: u8 = 0;
@@ -80,16 +77,15 @@ pub struct SharedHvState {
     pub apic_to_slot: [AtomicU8; 256],
     pub next_ap_slot: AtomicUsize,
     pub vcpu_ptrs: [AtomicU64; MAX_VCPUS],
-    // SMP snapshot rendezvous coordination (2-phase barrier, migration-safe)
-    pub rendezvous_lock: Mutex<()>,
-    pub rendezvous_active: AtomicBool,
-    pub rendezvous_op: AtomicU8,
-    pub rendezvous_arrived: AtomicUsize,
-    pub rendezvous_departed: AtomicUsize,
-    pub rendezvous_epoch: AtomicUsize,
-    pub rendezvous_tsc_offset: AtomicU64,
-    pub rendezvous_reset_num: AtomicU64,
-    pub snap_capture_vcpu: AtomicUsize,
+    /// I/O ports that end a live snapshot: those of PCI devices.
+    pub device_iopm_pa: PhysAddr,
+    pub ram: RamRanges,
+    // Exclusive execution during a live snapshot. See `hold.rs`.
+    /// `vcpu_index + 1` of the CPU that holds the guest, or `hold::NO_HOLDER`.
+    pub holder: AtomicUsize,
+    /// Host TSC at which a waiting CPU ends the snapshot.
+    pub hold_deadline: AtomicU64,
+    pub hold_expired: AtomicBool,
     pub mutable: Mutex<SharedMutable>,
 }
 
@@ -106,12 +102,15 @@ pub struct VcpuRuntime {
     pub guest_regs: GuestRegisters,
     pub guest_xsave: XSaveArea,
     pub host_xsave: XSaveArea,
-    // Per-vCPU snapshot save buffers for SMP capture/restore
-    pub snap_vmcb: Vmcb,
-    pub snap_regs: GuestRegisters,
-    pub snap_xsave: XSaveArea,
-    pub snap_lapic_tmict: u32,
-    pub snap_lapic_tmcct: u32,
+    pub hold_saved: hold::SavedControls,
+    pub snap_timer: LapicTimerSnapshot,
+    pub snap_registers: LiveRegisters,
+    /// This core runs guest code and can answer an NMI.
+    pub online: AtomicBool,
+    /// This core waits for the core that holds the guest.
+    pub parked: AtomicBool,
+    /// The hypervisor sent this core an NMI that has not arrived yet.
+    pub own_nmi: AtomicBool,
     pub has_run: bool,
     pub pending_tlb_flush: AtomicBool,
     pub cpuid_exits: u64,
@@ -133,6 +132,8 @@ impl SharedHvState {
         capabilities: SvmCapabilities,
         msrpm_pa: PhysAddr,
         iopm_pa: PhysAddr,
+        device_iopm_pa: PhysAddr,
+        ram: RamRanges,
         npt_root: Option<PhysAddr>,
         arena_start: u64,
         arena_end: u64,
@@ -142,6 +143,7 @@ impl SharedHvState {
         total_cpus: usize,
         arena: ReservedArena,
         scratch_pool: ScratchFramePool<SNAPSHOT_POOL_CAP>,
+        pristine_base: PhysAddr,
     ) {
         unsafe {
             core::ptr::write_bytes(dst as *mut u8, 0, core::mem::size_of::<Self>());
@@ -161,7 +163,9 @@ impl SharedHvState {
             core::ptr::addr_of_mut!((*dst).lapic_passthrough_restored)
                 .write(AtomicBool::new(total_cpus <= 1));
             core::ptr::addr_of_mut!((*dst).next_ap_slot).write(AtomicUsize::new(1));
-            core::ptr::addr_of_mut!((*dst).rendezvous_lock).write(Mutex::new(()));
+            core::ptr::addr_of_mut!((*dst).device_iopm_pa).write(device_iopm_pa);
+            core::ptr::addr_of_mut!((*dst).ram).write(ram);
+            core::ptr::addr_of_mut!((*dst).hold_deadline).write(AtomicU64::new(u64::MAX));
 
             for i in 0..256 {
                 (*dst).apic_to_slot[i].store(0xFF, Ordering::Relaxed);
@@ -176,6 +180,7 @@ impl SharedHvState {
                 let sm = &mut *guard as *mut SharedMutable;
                 core::ptr::addr_of_mut!((*sm).arena).write(arena);
                 SnapshotEngine::init_in_place(core::ptr::addr_of_mut!((*sm).snapshot), scratch_pool);
+                (*sm).snapshot.keep_pristine_copies(pristine_base);
                 core::ptr::addr_of_mut!((*sm).dynamic_mmio_maps).write(0);
                 core::ptr::addr_of_mut!((*sm).xapic_icr_hi_shadow).write(0);
             }
@@ -253,7 +258,8 @@ impl VcpuRuntime {
             core::ptr::addr_of_mut!((*dst).guest_regs).write(GuestRegisters::default());
             core::ptr::addr_of_mut!((*dst).guest_xsave).write(XSaveArea::new_initial());
             core::ptr::addr_of_mut!((*dst).host_xsave).write(XSaveArea::new_initial());
-            core::ptr::addr_of_mut!((*dst).snap_xsave).write(XSaveArea::new_initial());
+            // The BSP enters the guest before any AP exists.
+            core::ptr::addr_of_mut!((*dst).online).write(AtomicBool::new(vcpu_index == 0));
             core::ptr::addr_of_mut!((*dst).pending_tlb_flush).write(AtomicBool::new(false));
         }
     }
@@ -310,6 +316,7 @@ pub extern "sysv64" fn ap_rust_entry(shared_ctx: *mut u8, apic_id: u32) -> ! {
         shared.npt_root,
     );
 
+    vcpu.online.store(true, Ordering::Release);
     let now_online = shared.online_vcpus.fetch_add(1, Ordering::AcqRel) + 1;
     hv_println!(
         "[HV] AP #{} (APIC ID={}) online inside AMD-V -> guest real-mode SIPI {:#06x}:0000 ({}/{} online)",
@@ -334,7 +341,9 @@ pub extern "sysv64" fn host_vmexit_loop(ctx: *mut u8) -> ! {
         let vmcb = unsafe { &mut *(vcpu.guest_vmcb_pa.as_u64() as *mut Vmcb) };
         vmcb.control.vmcb_clean = 0;
         vmcb.control.nrip = 0;
-        if vcpu.pending_tlb_flush.swap(false, Ordering::AcqRel) {
+        // The holder may have split large pages, so a core that waited flushes its TLB.
+        let waited = hold::park_while_held(vcpu, shared);
+        if vcpu.pending_tlb_flush.swap(false, Ordering::AcqRel) || waited {
             vmcb.control.tlb_control = if flush_by_asid { 3 } else { 1 };
         } else if !vcpu.has_run && vmcb.control.tlb_control == 0 {
             vmcb.control.tlb_control = 1;
@@ -354,6 +363,9 @@ pub extern "sysv64" fn host_vmexit_loop(ctx: *mut u8) -> ! {
 
         let vmcb = unsafe { &mut *(vcpu.guest_vmcb_pa.as_u64() as *mut Vmcb) };
         vmcb.control.tlb_control = 0;
+        // Also clears the event that the last VMRUN injected, so a snapshot captured
+        // during this exit does not deliver it again on every restore.
+        vmcb.control.event_inj = event_inj::redeliver(vmcb.control.exit_int_info);
 
         let code = vmcb.control.exit_code;
         let info1 = vmcb.control.exit_info_1;
@@ -372,7 +384,7 @@ pub extern "sysv64" fn host_vmexit_loop(ctx: *mut u8) -> ! {
 
             exit_code::VMMCALL => {
                 vcpu.vmmcall_exits += 1;
-                handle_vmmcall(vcpu, shared, vmcb, flush_by_asid);
+                handle_vmmcall(vcpu, shared, vmcb);
             }
 
             exit_code::NPF => {
@@ -399,6 +411,8 @@ pub extern "sysv64" fn host_vmexit_loop(ctx: *mut u8) -> ! {
                     }
                     let new_vec = shared.ap_sipi_vectors[apic_byte].load(Ordering::Acquire);
                     shared.ap_reinit_state[apic_byte].store(AP_REINIT_IDLE, Ordering::Release);
+                    // An NMI from `hold::begin` may have merged with this one.
+                    vcpu.own_nmi.store(false, Ordering::SeqCst);
                     vcpu.guest_regs = GuestRegisters::default();
                     vcpu.guest_xsave = XSaveArea::new_initial();
                     unsafe {
@@ -422,8 +436,14 @@ pub extern "sysv64" fn host_vmexit_loop(ctx: *mut u8) -> ! {
                         vcpu.apic_id,
                         (new_vec as u16) << 8,
                     );
-                } else if shared.rendezvous_active.load(Ordering::Acquire) {
-                    participate_in_rendezvous(vcpu, shared, vmcb, flush_by_asid);
+                } else if vcpu.own_nmi.swap(false, Ordering::SeqCst) {
+                    // Another core asked this one to stop, or to end its snapshot. The
+                    // loop stops the core before the next VMRUN.
+                    if hold::is_holder(shared, vcpu) && shared.hold_expired.load(Ordering::SeqCst) {
+                        let mut sm = shared.mutable.lock();
+                        let reason = format_args!("it reached its time limit");
+                        hold::end_early(vcpu, shared, vmcb, &mut sm, reason);
+                    }
                 } else {
                     // Genuine guest/hardware NMI: re-inject into the guest transparently.
                     vmcb.control.event_inj = event_inj::NMI;
@@ -431,43 +451,41 @@ pub extern "sysv64" fn host_vmexit_loop(ctx: *mut u8) -> ! {
             }
 
             exit_code::INIT => {
+                // The guest took this CPU offline and restarts it. The INIT stays pending,
+                // so running the guest again would only repeat this exit.
                 hv_println!(
-                    "[HV] Unexpected hardware VMEXIT_INIT on vCPU #{} (APIC ID={})",
+                    "[HV] vCPU #{} (APIC ID={}) stopped: the guest restarted it, which blog_hv does not support",
                     vcpu.vcpu_index,
                     vcpu.apic_id
                 );
+                hold::stop_cpu(vcpu, shared, vmcb);
+            }
+
+            exit_code::PAUSE => {
+                if hold::expired(shared) {
+                    let mut sm = shared.mutable.lock();
+                    let reason = format_args!("it reached its time limit");
+                    hold::end_early(vcpu, shared, vmcb, &mut sm, reason);
+                } else {
+                    vcpu.advance_rip(shared, vmcb, 2);
+                }
             }
 
             exit_code::IOIO => {
                 let mut guard = shared.mutable.lock();
                 if guard.snapshot.is_fuzz_mode() {
-                    if let Some(npt_root) = shared.npt_root {
-                        let tsc = unsafe { core::arch::x86_64::_rdtsc() };
-                        let sm = &mut *guard;
-                        match sm.snapshot.handle_io_bailout(
-                            vmcb,
-                            &mut vcpu.guest_regs,
-                            &mut vcpu.guest_xsave,
-                            npt_root,
-                            &sm.arena,
-                            tsc,
-                            flush_by_asid,
-                        ) {
-                            Ok(reset_num) => {
-                                hv_println!(
-                                    "[HV] Fuzz IOIO bailout (info1={:#x}) -> reset #{}",
-                                    info1,
-                                    reset_num
-                                );
-                            }
-                            Err(e) => {
-                                hv_println!("[HV] Fuzz IOIO bailout restore error: {:?}", e);
-                            }
-                        }
-                    }
+                    bail_out(vcpu, shared, vmcb, &mut guard);
                 } else {
-                    vcpu.advance_rip(shared, vmcb, 1);
+                    let port = info1 >> 16;
+                    let reason = format_args!("the guest used device I/O port {:#x}", port);
+                    hold::end_early(vcpu, shared, vmcb, &mut guard, reason);
                 }
+            }
+
+            exit_code::HLT | exit_code::MWAIT => {
+                let mut sm = shared.mutable.lock();
+                let reason = format_args!("the guest waits for an interrupt");
+                hold::end_early(vcpu, shared, vmcb, &mut sm, reason);
             }
 
             exit_code::VMRUN
@@ -482,7 +500,14 @@ pub extern "sysv64" fn host_vmexit_loop(ctx: *mut u8) -> ! {
             exit_code::INVALID => {
                 hv_println!("[HV] FATAL VMEXIT_INVALID on vCPU #{}!", vcpu.vcpu_index);
                 dump_vmcb(vmcb);
-                halt_forever();
+                hold::stop_cpu(vcpu, shared, vmcb);
+            }
+
+            exit_code::SHUTDOWN if hold::is_holder(shared, vcpu) => {
+                hv_println!("[HV] The guest crashed (triple fault). Restoring its snapshot.");
+                restore_snapshot(vcpu, shared, vmcb);
+                // The restore comes first, because the crashed state cannot continue.
+                end_if_expired(vcpu, shared, vmcb);
             }
 
             exit_code::SHUTDOWN => {
@@ -495,7 +520,7 @@ pub extern "sysv64" fn host_vmexit_loop(ctx: *mut u8) -> ! {
                     vcpu.npf_exits
                 );
                 dump_vmcb(vmcb);
-                halt_forever();
+                hold::stop_cpu(vcpu, shared, vmcb);
             }
 
             other => {
@@ -507,7 +532,7 @@ pub extern "sysv64" fn host_vmexit_loop(ctx: *mut u8) -> ! {
                     info2
                 );
                 dump_vmcb(vmcb);
-                halt_forever();
+                hold::stop_cpu(vcpu, shared, vmcb);
             }
         }
     }
@@ -706,122 +731,10 @@ fn process_sipi_intercept(shared: &SharedHvState, icr_lo: u32, decoded: DecodedI
     }
 }
 
-/// Local APIC Timer Initial Count (`0x380`) and Current Count (`0x390`) offsets.
-const LAPIC_TMICT_OFFSET: u64 = 0x380;
-const LAPIC_TMCCT_OFFSET: u64 = 0x390;
-
-#[inline]
-fn save_lapic_timer(vcpu: &mut VcpuRuntime, shared: &SharedHvState) {
-    vcpu.snap_lapic_tmict = unsafe { xapic_read(shared.lapic_base, LAPIC_TMICT_OFFSET) };
-    vcpu.snap_lapic_tmcct = unsafe { xapic_read(shared.lapic_base, LAPIC_TMCCT_OFFSET) };
-}
-
-#[inline]
-fn restore_lapic_timer(vcpu: &VcpuRuntime, shared: &SharedHvState) {
-    if vcpu.snap_lapic_tmict != 0 {
-        let count = vcpu.snap_lapic_tmcct.max(10_000);
-        unsafe { xapic_write(shared.lapic_base, LAPIC_TMICT_OFFSET, count) };
-    }
-}
-
-/// Sibling vCPU barrier handler invoked on `VMEXIT_NMI` during SMP snapshot ops.
-fn participate_in_rendezvous(
-    vcpu: &mut VcpuRuntime,
-    shared: &SharedHvState,
-    vmcb: &mut Vmcb,
-    flush_by_asid: bool,
-) {
-    let epoch_before = shared.rendezvous_epoch.load(Ordering::Acquire);
-    let op = shared.rendezvous_op.load(Ordering::Acquire);
-
-    if op == REND_CAPTURE {
-        vcpu.snap_vmcb = *vmcb;
-        vcpu.snap_regs = vcpu.guest_regs;
-        vcpu.snap_xsave = vcpu.guest_xsave;
-        save_lapic_timer(vcpu, shared);
-    }
-
-    // Signal arrival at the barrier.
-    shared.rendezvous_arrived.fetch_add(1, Ordering::AcqRel);
-
-    // Wait until initiator finishes NPT work and advances rendezvous_epoch.
-    while shared.rendezvous_epoch.load(Ordering::Acquire) == epoch_before {
-        core::hint::spin_loop();
-    }
-
-    if op == REND_RESTORE {
-        *vmcb = vcpu.snap_vmcb;
-        vcpu.guest_regs = vcpu.snap_regs;
-        vcpu.guest_xsave = vcpu.snap_xsave;
-        vmcb.control.tsc_offset = shared.rendezvous_tsc_offset.load(Ordering::Acquire);
-        if vcpu.vcpu_index == shared.snap_capture_vcpu.load(Ordering::Acquire) {
-            vmcb.save.rax = shared.rendezvous_reset_num.load(Ordering::Acquire);
-        }
-        restore_lapic_timer(vcpu, shared);
-    } else if op == REND_RELEASE {
-        if vcpu.snap_lapic_tmict != 0
-            && unsafe { xapic_read(shared.lapic_base, LAPIC_TMCCT_OFFSET) } == 0
-        {
-            restore_lapic_timer(vcpu, shared);
-        }
-    }
-
-    // Flush guest ASID TLB on every participating vCPU after capture/restore/release.
-    vmcb.control.tlb_control = if flush_by_asid { 3 } else { 1 };
-    vmcb.control.vmcb_clean = 0;
-
-    // Phase 2: signal clean departure before initiator clears rendezvous_active or starts another op.
-    shared.rendezvous_departed.fetch_add(1, Ordering::AcqRel);
-}
-
-/// Pause all other online vCPUs via NMI before mutating shared NPT for snapshots.
-fn begin_smp_rendezvous(shared: &SharedHvState, op: u8) -> usize {
-    let online = shared.online_vcpus.load(Ordering::Acquire);
-    if online <= 1 {
-        return 0;
-    }
-    let others = online - 1;
-    shared.rendezvous_arrived.store(0, Ordering::Release);
-    shared.rendezvous_departed.store(0, Ordering::Release);
-    shared.rendezvous_op.store(op, Ordering::Release);
-    shared.rendezvous_active.store(true, Ordering::Release);
-
-    unsafe { send_nmi_all_excluding_self() };
-
-    // Wait for all sibling cores to park at VMEXIT_NMI.
-    for _ in 0..50_000_000u64 {
-        if shared.rendezvous_arrived.load(Ordering::Acquire) >= others {
-            break;
-        }
-        core::hint::spin_loop();
-    }
-    others
-}
-
-/// Release sibling vCPUs parked at `participate_in_rendezvous` and wait for
-/// all of them to depart before clearing `rendezvous_active` (2-phase barrier).
-fn end_smp_rendezvous(shared: &SharedHvState, others: usize, synced_tsc_offset: u64) {
-    if others == 0 {
-        return;
-    }
-    shared
-        .rendezvous_tsc_offset
-        .store(synced_tsc_offset, Ordering::Release);
-    shared.rendezvous_epoch.fetch_add(1, Ordering::AcqRel);
-    for _ in 0..50_000_000u64 {
-        if shared.rendezvous_departed.load(Ordering::Acquire) >= others {
-            break;
-        }
-        core::hint::spin_loop();
-    }
-    shared.rendezvous_active.store(false, Ordering::Release);
-}
-
 fn handle_vmmcall(
     vcpu: &mut VcpuRuntime,
     shared: &SharedHvState,
     vmcb: &mut Vmcb,
-    flush_by_asid: bool,
 ) {
     let Some(op) = decode_hypercall(vmcb.save.rax) else {
         inject_ud(vmcb);
@@ -852,120 +765,13 @@ fn handle_vmmcall(
             vcpu.advance_rip(shared, vmcb, 3);
         }
 
-        hypercall::SNAPSHOT_CAPTURE => {
-            vcpu.advance_rip(shared, vmcb, 3);
-            let Some(npt_root) = shared.npt_root else {
-                vmcb.save.rax = u64::MAX;
-                return;
-            };
-            // Pause all sibling cores BEFORE locking `shared.mutable` so any core
-            // currently servicing a CoW `#NPF` can finish and reach `VMEXIT_NMI`.
-            let _rlock = shared.rendezvous_lock.lock();
-            let others = begin_smp_rendezvous(shared, REND_CAPTURE);
-            save_lapic_timer(vcpu, shared);
-            let mut guard = shared.mutable.lock();
-            let tsc = unsafe { core::arch::x86_64::_rdtsc() };
-            vmcb.save.rax = 0;
-            // Save the initiator's own per-vCPU snapshot state too so restore stays
-            // exact even if the guest OS migrates the calling task to another core.
-            vcpu.snap_vmcb = *vmcb;
-            vcpu.snap_regs = vcpu.guest_regs;
-            vcpu.snap_xsave = vcpu.guest_xsave;
-            shared
-                .snap_capture_vcpu
-                .store(vcpu.vcpu_index, Ordering::Release);
-            let sm = &mut *guard;
-            match sm.snapshot.capture(
-                vmcb,
-                &vcpu.guest_regs,
-                &vcpu.guest_xsave,
-                npt_root,
-                &sm.arena,
-                tsc,
-                flush_by_asid,
-            ) {
-                Ok(protected) => {
-                    // Keep the 32-bit PCI/APIC/VGA/HPET MMIO hole [2 GiB .. 4 GiB) directly
-                    // writable so hardware LAPIC EOI/timer/VGA writes are never CoW-redirected
-                    // to RAM scratch frames or clobbered on snapshot release.
-                    make_gb_range_writable(&sm.arena, npt_root, 2, 4);
-                    hv_println!(
-                        "[HV] Live snapshot captured on vCPU #{} ({} online vCPUs) at RIP={:#x} CR3={:#x} ({} NPT leaves, pool={})",
-                        vcpu.vcpu_index,
-                        others + 1,
-                        vmcb.save.rip,
-                        vmcb.save.cr3,
-                        protected,
-                        sm.snapshot.scratch_available()
-                    );
-                }
-                Err(e) => {
-                    hv_println!("[HV] Snapshot capture failed: {:?}", e);
-                    vmcb.save.rax = u64::MAX;
-                }
-            }
-            drop(guard);
-            end_smp_rendezvous(shared, others, vmcb.control.tsc_offset);
+        hypercall::SNAPSHOT_CAPTURE | hypercall::FUZZ_START => {
+            capture_snapshot(vcpu, shared, vmcb, op == hypercall::FUZZ_START);
         }
 
-        hypercall::SNAPSHOT_RESTORE => {
-            let Some(npt_root) = shared.npt_root else {
-                vmcb.save.rax = u64::MAX;
-                vcpu.advance_rip(shared, vmcb, 3);
-                return;
-            };
-            let _rlock = shared.rendezvous_lock.lock();
-            let others = begin_smp_rendezvous(shared, REND_RESTORE);
-            restore_lapic_timer(vcpu, shared);
-            let mut guard = shared.mutable.lock();
-            let dirty_before = guard.snapshot.dirty_count();
-            let tsc = unsafe { core::arch::x86_64::_rdtsc() };
-            let sm = &mut *guard;
-            match sm.snapshot.restore(
-                vmcb,
-                &mut vcpu.guest_regs,
-                &mut vcpu.guest_xsave,
-                npt_root,
-                &sm.arena,
-                tsc,
-                flush_by_asid,
-            ) {
-                Ok(reset_num) => {
-                    let synced_tsc = vmcb.control.tsc_offset;
-                    shared
-                        .rendezvous_reset_num
-                        .store(reset_num, Ordering::Release);
-                    // Always restore THIS physical core from its own per-vCPU capture
-                    // state (preserving per-CPU GS_BASE, kernel stack, and ASID even if
-                    // the caller migrated across cores before calling SNAPSHOT_RESTORE).
-                    let cap_cpu = shared.snap_capture_vcpu.load(Ordering::Acquire);
-                    if vcpu.vcpu_index != cap_cpu {
-                        *vmcb = vcpu.snap_vmcb;
-                        vcpu.guest_regs = vcpu.snap_regs;
-                        vcpu.guest_xsave = vcpu.snap_xsave;
-                        vmcb.control.tsc_offset = synced_tsc;
-                        vmcb.control.tlb_control = if flush_by_asid { 3 } else { 1 };
-                        vmcb.control.vmcb_clean = 0;
-                    }
-                    if reset_num <= 10 || reset_num % 100 == 0 {
-                        hv_println!(
-                            "[HV] Live snapshot restored (#{}, {} vCPUs): reverted {} dirty 4K pages -> RIP={:#x}, pool={}",
-                            reset_num,
-                            others + 1,
-                            dirty_before,
-                            vmcb.save.rip,
-                            sm.snapshot.scratch_available()
-                        );
-                    }
-                }
-                Err(e) => {
-                    hv_println!("[HV] Snapshot restore failed: {:?}", e);
-                    vmcb.save.rax = u64::MAX;
-                    vcpu.advance_rip(shared, vmcb, 3);
-                }
-            }
-            drop(guard);
-            end_smp_rendezvous(shared, others, vmcb.control.tsc_offset);
+        hypercall::SNAPSHOT_RESTORE | hypercall::FUZZ_DONE => {
+            end_if_expired(vcpu, shared, vmcb);
+            restore_snapshot(vcpu, shared, vmcb);
         }
 
         hypercall::SNAPSHOT_STATS => {
@@ -982,104 +788,22 @@ fn handle_vmmcall(
 
         hypercall::SNAPSHOT_RELEASE => {
             vcpu.advance_rip(shared, vmcb, 3);
-            if let Some(npt_root) = shared.npt_root {
-                let _rlock = shared.rendezvous_lock.lock();
-                let others = begin_smp_rendezvous(shared, REND_RELEASE);
-                if vcpu.snap_lapic_tmict != 0
-                    && unsafe { xapic_read(shared.lapic_base, LAPIC_TMCCT_OFFSET) } == 0
-                {
-                    restore_lapic_timer(vcpu, shared);
-                }
-                let mut guard = shared.mutable.lock();
-                let sm = &mut *guard;
-                match sm.snapshot.release(vmcb, npt_root, &sm.arena, flush_by_asid) {
-                    Ok(()) => {
-                        let s = sm.snapshot.stats();
-                        hv_println!(
-                            "[HV] Snapshot released (resets={}, cow_faults={}, splits={}, io_bailouts={}, peak_dirty={}, pool={})",
-                            s.resets,
-                            s.cow_faults,
-                            s.huge_page_splits,
-                            s.io_bailouts,
-                            s.peak_dirty_pages,
-                            sm.snapshot.scratch_available()
-                        );
-                        vmcb.save.rax = 0;
-                    }
-                    Err(e) => {
-                        hv_println!("[HV] Snapshot release error: {:?}", e);
-                        vmcb.save.rax = u64::MAX;
-                    }
-                }
-                drop(guard);
-                end_smp_rendezvous(shared, others, vmcb.control.tsc_offset);
-            } else {
-                vmcb.save.rax = u64::MAX;
+            let mut sm = shared.mutable.lock();
+            let active = sm.snapshot.is_active();
+            let ok = hold::end(vcpu, shared, vmcb, &mut sm);
+            vmcb.save.rax = if ok { 0 } else { u64::MAX };
+            if active {
+                let s = sm.snapshot.stats();
+                hv_println!(
+                    "[HV] Snapshot released (resets={}, cow_faults={}, splits={}, io_bailouts={}, peak_dirty={}, pool={})",
+                    s.resets,
+                    s.cow_faults,
+                    s.huge_page_splits,
+                    s.io_bailouts,
+                    s.peak_dirty_pages,
+                    sm.snapshot.scratch_available()
+                );
             }
-        }
-
-        hypercall::FUZZ_START => {
-            vcpu.advance_rip(shared, vmcb, 3);
-            let Some(npt_root) = shared.npt_root else {
-                vmcb.save.rax = u64::MAX;
-                return;
-            };
-            let _rlock = shared.rendezvous_lock.lock();
-            let others = begin_smp_rendezvous(shared, REND_CAPTURE);
-            save_lapic_timer(vcpu, shared);
-            let mut guard = shared.mutable.lock();
-            let tsc = unsafe { core::arch::x86_64::_rdtsc() };
-            vmcb.save.rax = 0;
-            let sm = &mut *guard;
-            match sm.snapshot.capture(
-                vmcb,
-                &vcpu.guest_regs,
-                &vcpu.guest_xsave,
-                npt_root,
-                &sm.arena,
-                tsc,
-                flush_by_asid,
-            ) {
-                Ok(protected) => {
-                    sm.snapshot.enable_fuzz_isolation(vmcb, shared.iopm_pa);
-                    hv_println!(
-                        "[HV] Fuzz snapshot captured at RIP={:#x} ({} NPT leaves, IOIO_PROT enabled)",
-                        vmcb.save.rip,
-                        protected
-                    );
-                }
-                Err(e) => {
-                    hv_println!("[HV] Fuzz capture failed: {:?}", e);
-                    vmcb.save.rax = u64::MAX;
-                }
-            }
-            drop(guard);
-            end_smp_rendezvous(shared, others, vmcb.control.tsc_offset);
-        }
-
-        hypercall::FUZZ_DONE => {
-            let Some(npt_root) = shared.npt_root else {
-                vmcb.save.rax = u64::MAX;
-                vcpu.advance_rip(shared, vmcb, 3);
-                return;
-            };
-            let _rlock = shared.rendezvous_lock.lock();
-            let others = begin_smp_rendezvous(shared, REND_RESTORE);
-            restore_lapic_timer(vcpu, shared);
-            let mut guard = shared.mutable.lock();
-            let tsc = unsafe { core::arch::x86_64::_rdtsc() };
-            let sm = &mut *guard;
-            let _ = sm.snapshot.restore(
-                vmcb,
-                &mut vcpu.guest_regs,
-                &mut vcpu.guest_xsave,
-                npt_root,
-                &sm.arena,
-                tsc,
-                flush_by_asid,
-            );
-            drop(guard);
-            end_smp_rendezvous(shared, others, vmcb.control.tsc_offset);
         }
 
         hypercall::LOG_CHAR => {
@@ -1091,6 +815,143 @@ fn handle_vmmcall(
         _ => {
             inject_ud(vmcb);
         }
+    }
+}
+
+/// Service `SNAPSHOT_CAPTURE` and, with `fuzz` set, `FUZZ_START`.
+fn capture_snapshot(vcpu: &mut VcpuRuntime, shared: &SharedHvState, vmcb: &mut Vmcb, fuzz: bool) {
+    let started = match shared.npt_root {
+        Some(_) => hold::begin(vcpu, shared, vmcb),
+        None => hold::Begin::Failed,
+    };
+    if started == hold::Begin::Busy {
+        // RIP still points at the hypercall, so the guest repeats it after the wait.
+        return;
+    }
+    vcpu.advance_rip(shared, vmcb, 3);
+    let (hold::Begin::Held, Some(npt_root)) = (started, shared.npt_root) else {
+        vmcb.save.rax = u64::MAX;
+        return;
+    };
+
+    vmcb.save.rax = 0;
+    vcpu.snap_timer = LapicTimerSnapshot::capture(shared.lapic_base);
+    unsafe { vcpu.snap_registers.capture() };
+    let mut guard = shared.mutable.lock();
+    let sm = &mut *guard;
+    let captured = sm.snapshot.capture(
+        vmcb,
+        &vcpu.guest_regs,
+        &vcpu.guest_xsave,
+        npt_root,
+        &sm.arena,
+        unsafe { core::arch::x86_64::_rdtsc() },
+        shared.capabilities.flush_by_asid,
+    );
+    match captured {
+        Ok(leaves) => {
+            if fuzz {
+                sm.snapshot.enable_fuzz_isolation(vmcb, shared.iopm_pa);
+            }
+            if shared.lapic_passthrough_restored.load(Ordering::Acquire) {
+                // The local APIC belongs to this CPU, which keeps using it directly.
+                let lapic = PhysAddr::new(shared.lapic_base);
+                let (arena, flags) = (&mut sm.arena, NPT_RW_FLAGS);
+                if let Err(e) = map_4k(arena, npt_root, shared.lapic_base, lapic, flags, flags, |_| {}) {
+                    hv_println!("[HV] Cannot map the local APIC: {:?}", e);
+                }
+            }
+            hv_println!(
+                "[HV] {} snapshot captured on vCPU #{} at RIP={:#x} CR3={:#x} ({} NPT leaves, pool={})",
+                if fuzz { "Fuzz" } else { "Live" },
+                vcpu.vcpu_index,
+                vmcb.save.rip,
+                vmcb.save.cr3,
+                leaves,
+                sm.snapshot.scratch_available()
+            );
+            hold::extend_deadline(vcpu, shared);
+        }
+        Err(e) => {
+            hv_println!("[HV] Snapshot capture failed: {:?}", e);
+            hold::end(vcpu, shared, vmcb, sm);
+            vmcb.save.rax = u64::MAX;
+        }
+    }
+}
+
+/// Service `SNAPSHOT_RESTORE` and `FUZZ_DONE`.
+///
+/// Without an active snapshot, the guest continues after the hypercall and reads
+/// `u64::MAX` from `RAX`.
+fn restore_snapshot(vcpu: &mut VcpuRuntime, shared: &SharedHvState, vmcb: &mut Vmcb) {
+    let mut guard = shared.mutable.lock();
+    let sm = &mut *guard;
+    let dirty = sm.snapshot.dirty_count();
+    let restored = match shared.npt_root {
+        Some(npt_root) if sm.snapshot.is_active() => sm.snapshot.restore(
+            vmcb,
+            &mut vcpu.guest_regs,
+            &mut vcpu.guest_xsave,
+            npt_root,
+            &sm.arena,
+            unsafe { core::arch::x86_64::_rdtsc() },
+            shared.capabilities.flush_by_asid,
+        ),
+        _ => Err(SnapshotError::NoActiveSnapshot),
+    };
+    match restored {
+        Ok(reset_num) => {
+            restore_cpu_extras(vcpu, shared);
+            if reset_num <= 10 || reset_num % 100 == 0 {
+                hv_println!(
+                    "[HV] Live snapshot restored (#{}): reverted {} dirty 4K pages -> RIP={:#x}, pool={}",
+                    reset_num,
+                    dirty,
+                    vmcb.save.rip,
+                    sm.snapshot.scratch_available()
+                );
+            }
+        }
+        Err(e) => {
+            hv_println!("[HV] Snapshot restore failed: {:?}", e);
+            vcpu.advance_rip(shared, vmcb, 3);
+            vmcb.save.rax = u64::MAX;
+        }
+    }
+}
+
+/// End this CPU's snapshot if it lasted too long. With one CPU, no other CPU can do that.
+fn end_if_expired(vcpu: &VcpuRuntime, shared: &SharedHvState, vmcb: &mut Vmcb) {
+    if hold::is_holder(shared, vcpu) && hold::expired(shared) {
+        let mut sm = shared.mutable.lock();
+        hold::end_early(vcpu, shared, vmcb, &mut sm, format_args!("it reached its time limit"));
+    }
+}
+
+/// Finish a restore: reload what neither the VMCB nor the world switch covers, and start
+/// the time limit of the next iteration.
+fn restore_cpu_extras(vcpu: &VcpuRuntime, shared: &SharedHvState) {
+    vcpu.snap_timer.restore(shared.lapic_base);
+    unsafe { vcpu.snap_registers.restore() };
+    hold::extend_deadline(vcpu, shared);
+}
+
+/// End a fuzz-mode iteration that tried to use a device, and restore the snapshot.
+fn bail_out(vcpu: &mut VcpuRuntime, shared: &SharedHvState, vmcb: &mut Vmcb, sm: &mut SharedMutable) {
+    let Some(npt_root) = shared.npt_root else { return };
+    let restored = sm.snapshot.handle_io_bailout(
+        vmcb,
+        &mut vcpu.guest_regs,
+        &mut vcpu.guest_xsave,
+        npt_root,
+        &sm.arena,
+        unsafe { core::arch::x86_64::_rdtsc() },
+        shared.capabilities.flush_by_asid,
+    );
+    match restored {
+        Ok(_) => restore_cpu_extras(vcpu, shared),
+        Err(e) => hv_println!("[HV] Fuzz bailout could not restore the snapshot: {:?}", e),
     }
 }
 
@@ -1139,15 +1000,15 @@ fn handle_npf(
 ) {
     let Some(npt_root) = shared.npt_root else {
         hv_println!("[HV] Unexpected NPF without NPT at GPA={:#x}", faulting_gpa);
-        halt_forever();
+        hold::stop_cpu(vcpu, shared, vmcb);
     };
 
     let is_present = (info1 & npf_info1::PRESENT) != 0;
     let is_write = (info1 & npf_info1::WRITE) != 0;
 
     // 1. Trapped xAPIC MMIO page (`0xFEE0_0000..0xFEE0_0FFF`) during SMP AP bring-up.
-    if !is_present && (faulting_gpa & !0xFFF) == shared.lapic_base {
-        // If another core already restored 1:1 LAPIC pass-through, just flush TLB and retry!
+    if (faulting_gpa & !0xFFF) == shared.lapic_base && !is_present {
+        // If another core already lifted the trap, just flush TLB and retry!
         if shared.lapic_passthrough_restored.load(Ordering::Acquire) {
             vmcb.control.tlb_control = if flush_by_asid { 3 } else { 1 };
             return;
@@ -1187,51 +1048,43 @@ fn handle_npf(
             offset,
             &insn_bytes[..fetched.min(8)]
         );
-        halt_forever();
+        drop(guard);
+        hold::stop_cpu(vcpu, shared, vmcb);
     }
 
-    // 2. Copy-on-Write write fault on a read-only golden snapshot page.
+    // 2. Write to a page that an active snapshot protects.
     if is_present && is_write {
         let mut guard = shared.mutable.lock();
-        if guard.snapshot.is_active() {
-            let sm = &mut *guard;
-            match sm
-                .snapshot
-                .handle_npf_cow(&mut sm.arena, npt_root, info1, faulting_gpa)
-            {
-                Ok(_scratch_hpa) => {
-                    vmcb.control.tlb_control = if flush_by_asid { 3 } else { 1 };
-                    return;
+        let sm = &mut *guard;
+        if sm.snapshot.is_active() {
+            let page = faulting_gpa & !0xFFF;
+            let copyable = shared.ram.contains(page);
+            let copied = match copyable {
+                true => sm
+                    .snapshot
+                    .handle_npf_cow(&mut sm.arena, npt_root, info1, faulting_gpa)
+                    .map(|_| ()),
+                false => Err(SnapshotError::NonCowFault {
+                    exit_info_1: info1,
+                    gpa: faulting_gpa,
+                }),
+            };
+            if let Err(e) = copied {
+                if sm.snapshot.is_fuzz_mode() {
+                    bail_out(vcpu, shared, vmcb, sm);
+                } else if copyable {
+                    let reason = format_args!("copy-on-write failed at {:#x}: {:?}", faulting_gpa, e);
+                    hold::end_early(vcpu, shared, vmcb, sm, reason);
+                } else {
+                    let reason = format_args!("the guest wrote to a device at {:#x}", faulting_gpa);
+                    hold::end_early(vcpu, shared, vmcb, sm, reason);
                 }
-                Err(e) => {
-                    hv_println!(
-                        "[HV] Snapshot CoW fault failed at GPA={:#x} info1={:#x}: {:?}",
-                        faulting_gpa,
-                        info1,
-                        e
-                    );
-                    if sm.snapshot.is_fuzz_mode() {
-                        let tsc = unsafe { core::arch::x86_64::_rdtsc() };
-                        let _ = sm.snapshot.handle_io_bailout(
-                            vmcb,
-                            &mut vcpu.guest_regs,
-                            &mut vcpu.guest_xsave,
-                            npt_root,
-                            &sm.arena,
-                            tsc,
-                            flush_by_asid,
-                        );
-                        return;
-                    }
-                    halt_forever();
-                }
+                return;
             }
-        } else {
-            // Another vCPU just released the snapshot (restoring NPT write permissions)
-            // while this core had a stale read-only NPT TLB entry in flight. Flush and retry.
-            vmcb.control.tlb_control = if flush_by_asid { 3 } else { 1 };
-            return;
         }
+        // Either the page is writable now, or this core used a stale TLB entry.
+        vmcb.control.tlb_control = if flush_by_asid { 3 } else { 1 };
+        return;
     }
 
     // 3. Not-present fault outside our protected hypervisor arena:
@@ -1244,18 +1097,12 @@ fn handle_npf(
         if !overlaps_arena && !overlaps_tramp && !overlaps_lapic {
             let mut guard = shared.mutable.lock();
             if guard.snapshot.is_fuzz_mode() {
-                let tsc = unsafe { core::arch::x86_64::_rdtsc() };
-                let sm = &mut *guard;
-                let _ = sm.snapshot.handle_io_bailout(
-                    vmcb,
-                    &mut vcpu.guest_regs,
-                    &mut vcpu.guest_xsave,
-                    npt_root,
-                    &sm.arena,
-                    tsc,
-                    flush_by_asid,
-                );
+                bail_out(vcpu, shared, vmcb, &mut guard);
                 return;
+            }
+            if guard.snapshot.is_active() {
+                let reason = format_args!("the guest used a device at {:#x}", faulting_gpa);
+                hold::end_early(vcpu, shared, vmcb, &mut guard, reason);
             }
             if map_2m(
                 &mut guard.arena,
@@ -1298,7 +1145,7 @@ fn handle_npf(
         vmcb.save.rip
     );
     dump_vmcb(vmcb);
-    halt_forever();
+    hold::stop_cpu(vcpu, shared, vmcb);
 }
 
 fn emulate_xapic_write(

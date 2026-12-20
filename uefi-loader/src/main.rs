@@ -12,6 +12,7 @@
 #![no_main]
 
 mod chainload;
+mod hold;
 mod memmap;
 mod runtime;
 mod serial;
@@ -27,8 +28,8 @@ use hypervisor::svm::{
     check_svm_support, enable_svm,
     lapic::host_lapic_base,
     paging::{
-        NPT_RW_FLAGS, PAGE_SIZE_1G, PTE_PRESENT, PTE_WRITABLE, identity_map_range_2m, unmap_4k,
-        unmap_range,
+        NPT_RW_FLAGS, PAGE_SIZE_1G, PTE_PRESENT, PTE_WRITABLE, identity_map_range_2m, map_4k,
+        unmap_4k, unmap_range,
     },
     passthrough::{
         HostDescriptorTables, capture_live_cpu_state, init_efer_shadow_msrpm, init_passthrough_vmcb,
@@ -46,13 +47,19 @@ use x86_64::registers::{
     model_specific::Msr,
 };
 
-use memmap::{ReservedArena, install_get_memory_map_hook, query_max_physical_address};
+use memmap::{RamRanges, ReservedArena, install_get_memory_map_hook};
 use runtime::{
-    MAX_VCPUS, SNAPSHOT_POOL_CAP, SharedHvState, VcpuRuntime, ap_rust_entry, host_vmexit_loop,
+    MAX_VCPUS, SNAPSHOT_MAX_DIRTY, SNAPSHOT_POOL_CAP, SharedHvState, VcpuRuntime, ap_rust_entry, host_vmexit_loop,
 };
 
 /// Total reserved physical arena size: 48 MiB (12288 x 4 KiB pages).
 const ARENA_PAGES: usize = 12288;
+/// I/O ports of devices that a snapshot cannot rewind. Firmware places the ports of PCI
+/// devices at `0x1000` and above. The ranges below that belong to QEMU's `fw_cfg`, which
+/// reads guest memory, to the IDE controllers, and to PCI configuration.
+const FIRST_PCI_IO_PORT: u16 = 0x1000;
+const LEGACY_DEVICE_PORTS: [core::ops::RangeInclusive<u16>; 4] =
+    [0x170..=0x177, 0x1F0..=0x1F7, 0x510..=0x51B, 0xCF8..=0xCFF];
 /// Private host stack size per vCPU: 64 KiB (16 x 4 KiB pages).
 const HOST_STACK_PAGES: usize = 16;
 
@@ -303,7 +310,12 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
     );
 
     // 4. Determine physical memory ceiling before allocating reserved memory.
-    let max_phys = query_max_physical_address(bs);
+    let Some(ram) = RamRanges::from_firmware(bs) else {
+        hv_println!("[HV] Cannot read the RAM ranges from the UEFI memory map");
+        return Status::UNSUPPORTED;
+    };
+    // At least 4 GiB, which covers the local APIC, the I/O APIC, and the firmware flash.
+    let max_phys = ram.end().max(4 * PAGE_SIZE_1G);
     let npt_limit = ((max_phys + PAGE_SIZE_1G - 1) & !(PAGE_SIZE_1G - 1)).max(4 * PAGE_SIZE_1G);
     let host_map_limit = npt_limit.max(16 * PAGE_SIZE_1G);
     hv_println!(
@@ -376,6 +388,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
     // 7. Allocate shared MSRPM, IOPM, HostDescriptorTables, and private Host CR3.
     let msrpm_pa = arena.allocate_contiguous_zeroed_frames(2).expect("MSRPM alloc");
     let iopm_pa = arena.allocate_contiguous_zeroed_frames(3).expect("IOPM alloc");
+    let device_iopm_pa = arena.allocate_contiguous_zeroed_frames(3).expect("device IOPM alloc");
     let host_tables_pages =
         (core::mem::size_of::<HostDescriptorTables>() + PAGE_SIZE - 1) / PAGE_SIZE;
     let host_tables_pa = arena
@@ -389,6 +402,11 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
             init_efer_shadow_msrpm(phys_as_mut::<Msrpm>(&arena, msrpm_pa));
         }
         phys_as_mut::<Iopm>(&arena, iopm_pa).intercept_all();
+        let device_iopm = phys_as_mut::<Iopm>(&arena, device_iopm_pa);
+        device_iopm.intercept_from(FIRST_PCI_IO_PORT);
+        for port in LEGACY_DEVICE_PORTS.into_iter().flatten() {
+            device_iopm.set_intercept_port(port, true);
+        }
         phys_as_mut::<HostDescriptorTables>(&arena, host_tables_pa).init_in_place();
     }
 
@@ -413,7 +431,11 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
         unmap_range(&mut arena, root, arena_start, arena_end, NPT_RW_FLAGS, |_| {})
             .expect("NPT unmap hypervisor arena");
         if smp_enabled {
-            let _ = unmap_4k(&mut arena, root, tramp_pa, NPT_RW_FLAGS, |_| {});
+            // Windows reads reserved low memory, so the guest needs a page here. Give it a
+            // blank one in place of the trampoline.
+            let decoy = arena.allocate_zeroed_frame().expect("trampoline decoy alloc");
+            map_4k(&mut arena, root, tramp_pa, decoy, NPT_RW_FLAGS, NPT_RW_FLAGS, |_| {})
+                .expect("NPT trampoline decoy map");
             let _ = unmap_4k(&mut arena, root, lapic_base, NPT_RW_FLAGS, |_| {});
         }
         Some(root)
@@ -427,6 +449,9 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
         .expect("scratch pool alloc");
     let scratch_pool =
         ScratchFramePool::<SNAPSHOT_POOL_CAP>::from_contiguous(scratch_base, SNAPSHOT_POOL_CAP);
+    let pristine_base = arena
+        .allocate_contiguous_zeroed_frames(SNAPSHOT_MAX_DIRTY)
+        .expect("pristine page copies alloc");
 
     let shared_pages = (core::mem::size_of::<SharedHvState>() + PAGE_SIZE - 1) / PAGE_SIZE;
     let shared_pa = arena
@@ -491,6 +516,8 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
             caps,
             msrpm_pa,
             iopm_pa,
+            device_iopm_pa,
+            ram,
             npt_root,
             arena_start,
             arena_end,
@@ -500,6 +527,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
             active_cpus,
             arena,
             scratch_pool,
+            pristine_base,
         );
         for slot in 0..active_cpus {
             (*shared_ptr).vcpu_ptrs[slot].store(vcpu_ptrs[slot] as u64, Ordering::Release);

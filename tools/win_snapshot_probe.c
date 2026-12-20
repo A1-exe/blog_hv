@@ -124,6 +124,10 @@ int main(void) {
     uint64_t iter = vmmcall_capture();
 
     __asm__ volatile ("movdqa %%xmm7, %0" : "=m"(xmm_check) :: "memory");
+    if (iter == UINT64_MAX) {
+        printf("[WIN-PROBE] FAIL: the hypervisor refused the capture\n");
+        return 6;
+    }
     if (xmm_check[0] != xmm_golden[0] || xmm_check[1] != xmm_golden[1] ||
         stack_golden != 0xA1B2C3D4E5F60718ULL) {
         vmmcall_release();

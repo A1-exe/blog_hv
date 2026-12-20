@@ -1,63 +1,22 @@
 use std::{
-    env,
     fs,
     path::{Path, PathBuf},
-    process::{Command, ExitCode},
+    process::ExitCode,
 };
 
-fn first_existing(candidates: &[&str]) -> Option<PathBuf> {
-    candidates.iter().map(Path::new).find(|p| p.exists()).map(PathBuf::from)
-}
-
-fn system_ovmf_paths() -> (PathBuf, PathBuf) {
-    // Prefer the 4M firmware pair; fall back to non-4M if needed.
-    let code = first_existing(&[
-        "/usr/share/OVMF/OVMF_CODE_4M.fd",
-        "/usr/share/OVMF/OVMF_CODE.fd",
-    ])
-    .expect("OVMF CODE not found (looked for OVMF_CODE_4M.fd and OVMF_CODE.fd in /usr/share/OVMF)");
-
-    let vars_tmpl = first_existing(&[
-        "/usr/share/OVMF/OVMF_VARS_4M.fd",
-        "/usr/share/OVMF/OVMF_VARS.fd",
-    ])
-    .expect("OVMF VARS not found (looked for OVMF_VARS_4M.fd and OVMF_VARS.fd in /usr/share/OVMF)");
-
-    (code, vars_tmpl)
-}
-
-fn target_ovmf_dir() -> PathBuf {
-    let target = env::var("CARGO_TARGET_DIR").unwrap_or_else(|_| "target".to_string());
-    let dir = Path::new(&target).join("ovmf");
-    fs::create_dir_all(&dir).expect("failed to create target/ovmf directory");
-    dir
-}
-
-fn writable_vars_path(ovmf_dir: &Path, vars_template: &Path) -> PathBuf {
-    let fname = if vars_template.file_name().and_then(|n| n.to_str()).unwrap_or("").contains("_4M") {
-        "OVMF_VARS_4M.writable.fd"
-    } else {
-        "OVMF_VARS.writable.fd"
-    };
-    let dst = ovmf_dir.join(fname);
-    // Always refresh the writable copy (cheap, avoids stale perms/contents).
-    fs::copy(vars_template, &dst).unwrap_or_else(|e| {
-        panic!(
-            "failed to copy VARS template from {} to {}: {e}",
-            vars_template.display(),
-            dst.display()
-        )
-    });
-    dst
-}
+use blog_hv::{RunDir, qemu_command, system_ovmf_paths};
 
 fn main() -> ExitCode {
     // Resolve firmware files from the system
     let (code_path, vars_template) = system_ovmf_paths();
 
     // Prepare cargo-cleanable outputs
-    let ovmf_dir = target_ovmf_dir();
-    let vars_rw = writable_vars_path(&ovmf_dir, &vars_template);
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let run = RunDir::create(&root).expect("failed to create target/guest-vm");
+    let vars_rw = run.path().join("vars.fd");
+    fs::copy(&vars_template, &vars_rw).expect("failed to copy OVMF VARS template");
+    let ovmf_dir = root.join("target").join("ovmf");
+    fs::create_dir_all(&ovmf_dir).expect("failed to create target/ovmf");
     let ovmf_log = ovmf_dir.join("ovmf.log");
 
     // UEFI ESP image produced by your build script
@@ -68,8 +27,10 @@ fn main() -> ExitCode {
     }
 
     // Launch QEMU (reliable, debug-friendly defaults)
-    let mut qemu = Command::new("qemu-system-x86_64");
+    let mut qemu = qemu_command();
     qemu.args([
+        // QEMU's default CPU lacks nested paging, which the snapshot demo needs.
+        "-cpu", "qemu64,+npt",
         "-serial", "stdio",
 
         // Firmware: unit=0 = CODE (readonly), unit=1 = VARS (writable copy)
